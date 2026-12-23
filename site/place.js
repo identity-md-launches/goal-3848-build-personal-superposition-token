@@ -42,19 +42,60 @@ export function keccak(data) {
 }
 
 const root = '0x2d28386345be0603e2ca44176202d283b31533202b8070b80db670540dea8bb8'
-export function validate(d,p) {
-  check(d.chainId === 11155111 && address(d.contract) && hash(d.transactionHash) &&
-    hash(d.codeHash) && Number.isSafeInteger(Number(d.blockNumber)) && Number(d.blockNumber)>0 &&
-    d.root.toLowerCase() === root && p.root.toLowerCase() === root &&
-    p.proofs && typeof p.proofs === 'object' && !Array.isArray(p.proofs), 'Invalid deployment or proofs')
-  for (const [key,list] of Object.entries(p.proofs)) {
-    check(address(key) && key === key.toLowerCase() && Array.isArray(list) && list.every(hash),'Invalid proof file')
+export const pools = {
+  individuals: {label:'Individuals', first:61, last:1530, root:'0x2df0507d', next:'0x8713857d',
+    claimed:'0x9cfff685', eligible:'0xbac17459', claim:'0xe57e0828'},
+  organisations: {label:'Organisations', first:1531, last:3000, root:'0x12d4080d', next:'0xa386e7c2',
+    claimed:'0xdd6edbe0', eligible:'0x28996fbe', claim:'0x44a78266'}
+}
+export function poolOf(id) {
+  check(Number.isInteger(id) && id>=1 && id<=3000,'Invalid place ID')
+  return id<=60 ? 'Founder' : id<=1530 ? 'Individuals' : 'Organisations'
+}
+function matchesCreation(d,r) {
+  if(r.contractAddress!=null)return r.contractAddress.toLowerCase()===d.contract.toLowerCase()
+  // Factory transactions have no top-level contractAddress.
+  const topic='0xdeaa91b6123d068f5821d0fb0678463d1a8a6079fe8af5de3ce5e896dcf9133d'
+  function allocation(first,last,to) {
+    const topics=[topic,'0x'+word(first),'0x'+word(0),'0x'+word(to)]
+    return r.logs?.some(log=>!log.removed && log.address.toLowerCase()===d.contract.toLowerCase() &&
+      log.data.toLowerCase()==='0x'+word(last) && log.topics.length===4 &&
+      topics.every((value,i)=>log.topics[i].toLowerCase()===value))
+  }
+  return allocation(1,60,d.founder) && allocation(61,3000,d.contract)
+}
+export function validate(d,p,r) {
+  check(d?.chainId === 11155111 && address(d.contract) && hash(d.transactionHash) &&
+    address(d.founder) && d.contract.toLowerCase()!==d.founder.toLowerCase() &&
+    hash(d.codeHash) && Number.isSafeInteger(Number(d.blockNumber)) && Number(d.blockNumber)>0,
+    'Invalid deployment')
+  check(['0x1',1,'1'].includes(r?.status) && hash(r.blockHash) &&
+    r.transactionHash?.toLowerCase()===d.transactionHash.toLowerCase() &&
+    matchesCreation(d,r) &&
+    BigInt(r.blockNumber)===BigInt(d.blockNumber),'Invalid deployment receipt')
+  for(const key of Object.keys(pools)) {
+    const tree=p?.[key]
+    check(d[key+'Root']?.toLowerCase()===root && tree?.root?.toLowerCase()===root &&
+      tree.proofs && Object.keys(tree.proofs).length===1,'Invalid '+key+' tree')
+    const [[member,proof]]=Object.entries(tree.proofs)
+    check(address(member) && member===member.toLowerCase() && keccak(member)===root &&
+      Array.isArray(proof) && proof.length===0,'Invalid '+key+' proof')
   }
 }
 const word = n => BigInt(n).toString(16).padStart(64,'0')
 const array = proof => word(proof.length)+proof.map(x=>x.slice(2)).join('')
-export const claimData = proof => '0xb391c508'+word(32)+array(proof)
+export const claimData = (key,proof) => pools[key].claim+word(32)+array(proof)
+
+export async function simulate(rpc,d,account,s,key) {
+  const group=s.groups[key]
+  check(!group.reason,group.reason)
+  const tx={from:account,to:d.contract,value:'0x0',data:claimData(key,group.proof)}
+  const result=await rpc('eth_call',[tx,s.block])
+  check(hash(result) && Number(result)===group.nextId,'Unexpected simulated place')
+  return tx
+}
 export async function snapshot(rpc,d,p,account,id) {
+  const pool=poolOf(id)
   const block = await rpc('eth_blockNumber')
   check(/^0x[0-9a-f]+$/i.test(block) && BigInt(block)>=BigInt(d.blockNumber),'Deployment block unavailable')
   const code = await rpc('eth_getCode',[d.contract,block])
@@ -64,23 +105,33 @@ export async function snapshot(rpc,d,p,account,id) {
     check(hash(result),'Invalid contract response')
     return result.toLowerCase()
   }
-  check(await read('0x2eb4a7ab')===root,'Merkle root mismatch')
-  const proof=p.proofs[account]
-  const [next,claimed,allowed,owner,uri,receipt] = await Promise.all([
-    read('0x61b8ce8c'), read('0xc884ef83'+word(account)),
-    read('0x8f4b3c02'+word(account)+word(64)+array(proof ?? [])),
+  check(await read('0x4d853ee5')==='0x'+word(d.founder),'Founder mismatch')
+  async function eligibility([key,g]) {
+    check(await read(g.root)===root,'Merkle root mismatch')
+    const proof=p[key].proofs[account.toLowerCase()]
+    const [next,claimed,allowed]=await Promise.all([
+      read(g.next),read(g.claimed+word(account)),
+      proof ? read(g.eligible+word(account)+word(64)+array(proof)) : 0
+    ])
+    const nextId=Number(next)
+    check(nextId>=g.first && nextId<=g.last+1 && BigInt(claimed)<=1n && BigInt(allowed)<=1n,
+      'Invalid pool state')
+    const reason=BigInt(claimed) ? 'Already claimed' : nextId>g.last ? 'All places claimed' :
+      !BigInt(allowed) ? 'Not on allowlist' : ''
+    return [key,{nextId,proof,reason}]
+  }
+  const [entries,ownerWord,uri,receipt] = await Promise.all([
+    Promise.all(Object.entries(pools).map(eligibility)),
     read('0x6352211e'+word(id)),
     rpc('eth_call',[{to:d.contract,data:'0xc87b56dd'+word(id)},block]),
     read('0x45164e7b'+word(id))
   ])
-  const nextId=Number(next)
-  check(nextId>=1 && nextId<=3001 && BigInt(allowed)<=1n && BigInt(owner)<2n**160n &&
-    BigInt(owner)>0n,'Invalid Place state')
-  const reason = BigInt(claimed) ? 'Already claimed with this wallet.' :
-    nextId>3000 ? 'All places claimed.' :
-    !proof || !BigInt(allowed) ? 'Wallet not on the allowlist.' : ''
-  const content = await decode(uri,receipt,id,d.contract)
-  return {block,proof,nextId,reason,owner:'0x'+owner.slice(-40),...content}
+  check(BigInt(ownerWord)<2n**160n && BigInt(ownerWord)>0n,'Invalid owner')
+  const owner='0x'+ownerWord.slice(-40)
+  const content=await decode(uri,receipt,id,d.contract)
+  const holder=owner===d.contract.toLowerCase()?null:owner
+  check(content.json.holder_address===holder,'Metadata owner mismatch')
+  return {block,groups:Object.fromEntries(entries),pool,owner,...content}
 }
 
 async function decode(uri,receipt,id,contract) {
@@ -96,20 +147,21 @@ async function decode(uri,receipt,id,contract) {
   const raw=new TextDecoder('utf-8',{fatal:true}).decode(bytes)
   const json=JSON.parse(raw)
   check(String(json.id)===String(id) && String(json.chainId)==='11155111' &&
-    json.collection?.toLowerCase()===contract.toLowerCase() && String(json.$PLACE)==='1' &&
-    ['name','tile','address','words','bound_key'].every(k=>Object.hasOwn(json,k)) &&
+    json.collection?.toLowerCase()===contract.toLowerCase() && json.place_value===1 &&
+    Object.keys(json).join(',')==='id,chainId,collection,name,tile_id,holder_address,words,place_value,bound_key' &&
+    typeof json.name==='string' && json.tile_id===null && json.words===null &&
     (json.bound_key===null || address(json.bound_key)), 'Metadata does not match this place')
   return {json,bytes,raw,digest}
 }
 
 const event='0xd8138f8a3f377c5259ca548e70e4c2de94f129f5a11036a15b69513cba2b426a'
-export function mined(receipt,tx,contract,account) {
+export function mined(receipt,tx,contract,account,key) {
   check(receipt.transactionHash.toLowerCase()===tx.toLowerCase(),'Unexpected transaction receipt')
   check(receipt.status==='0x1','Claim reverted')
   const logs=receipt.logs.filter(l=>!l.removed && l.address.toLowerCase()===contract.toLowerCase() &&
     l.topics.length===3 && l.topics[0].toLowerCase()===event &&
     l.topics[1].toLowerCase()==='0x'+word(account) && hash(l.topics[2]))
   const id=Number(logs[0]?.topics[2])
-  check(logs.length===1 && id>=1 && id<=3000,'Missing or ambiguous Claimed event')
+  check(logs.length===1 && poolOf(id)===pools[key].label,'Missing or ambiguous Claimed event')
   return id
 }

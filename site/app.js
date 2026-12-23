@@ -1,4 +1,4 @@
-import {address,check,hash,validate,snapshot,claimData,mined} from './place.js'
+import {address,check,hash,validate,snapshot,pools,simulate,mined} from './place.js'
 
 const el = id => document.getElementById(id)
 const show = (id,value) => { el(id).textContent=value }
@@ -8,11 +8,16 @@ let provider, deployment, proofs, version=0, selected=1, ready, download
 let submitting=false, pending, timer, connecting=false
 const chain='0xaa36a7'
 function buttons() {
-  el('claim').disabled=!ready || !!ready.reason || submitting || !!pending || connecting
+  for(const key of Object.keys(pools)) {
+    const group=ready?.groups[key]
+    el(key).disabled=!group || !!group.reason || submitting || !!pending || connecting
+    show(key,pools[key].label+' · '+(group?.reason || 'Claim next place'))
+  }
+  for(const input of el('browse').elements)input.disabled=!deployment
   el('connect').disabled=!deployment || !provider || submitting || connecting
   el('wallet').disabled=submitting || connecting
-  el('prev').disabled=selected===1
-  el('next').disabled=selected===3000
+  el('prev').disabled=!deployment || selected===1
+  el('next').disabled=!deployment || selected===3000
 }
 function clear() {
   version++
@@ -24,7 +29,6 @@ function clear() {
   for(const key of ['account','fields','digest','raw']) show(key,'')
   show('title','Awaiting verification')
   show('state','No place loaded')
-  show('claim','Claim next place')
   show('connect','Connect wallet')
   buttons()
   return version
@@ -32,10 +36,10 @@ function clear() {
 function display(s) {
   const j=s.json
   show('title','Place #'+selected)
-  show('state',j.bound_key===null?'UNBOUND':'BOUND')
+  show('state',s.pool+' · '+(selected<=60?'Direct allocation':j.bound_key===null?'UNBOUND':'BOUND'))
   for(const [name,value] of Object.entries({
-    'Original claimant':j.bound_key,'Current owner':s.owner,Name:j.name,Tile:j.tile,
-    Address:j.address,Words:j.words,Collection:j.collection,Chain:j.chainId,Block:Number(s.block)
+    'Original claimant':j.bound_key,'Current owner':s.owner,Name:j.name,Tile:j.tile_id,
+    Holder:j.holder_address,Words:j.words,Collection:j.collection,Chain:j.chainId,Block:Number(s.block)
   })) {
     const dt=document.createElement('dt'),dd=document.createElement('dd')
     dt.textContent=name
@@ -84,14 +88,14 @@ async function refresh() {
   const v=clear()
   if(!deployment) {
     try {
-      const [d,p]=await Promise.all([file('deployment'),file('proofs')])
+      const [d,p,r]=await Promise.all([file('deployment'),file('proofs'),file('receipt')])
       if(v!==version)return
-      validate(d,p)
+      validate(d,p,r)
       deployment=d
       proofs=p
-      show('deployment',JSON.stringify(d,null,2))
+      show('deployment',JSON.stringify({deployment:d,receipt:r},null,2))
     } catch {
-      if(v===version)status('Read-only. Missing or invalid deployment.json or proofs.json.')
+      if(v===version)status('Read-only. Missing or invalid deployment.json, proofs.json or receipt.json.')
       return
     }
   }
@@ -110,12 +114,12 @@ async function refresh() {
         timer=setTimeout(refresh,4000)
         return
       }
-      const {tx,account}=pending
+      const {tx,account,key}=pending
       pending=null
       try {
-        const id=mined(receipt,tx,deployment.contract,account)
+        const id=mined(receipt,tx,deployment.contract,account,key)
         choose(id)
-        show('tx','Claim confirmed for #'+id+' · '+tx)
+        show('tx',pools[key].label+' claim confirmed · '+tx)
       } catch(error) {
         show('tx','Claim transaction · '+tx+' · '+error.message)
         throw error
@@ -130,8 +134,8 @@ async function refresh() {
     guard()
     display(s)
     ready={...s,account}
-    if(!s.reason)show('claim','Claim next place · #'+s.nextId)
-    status('Verified #'+selected+'. '+(s.reason || 'Wallet eligible.'))
+    const available=Object.values(s.groups).some(g=>!g.reason)
+    status('Verified #'+selected+'. '+(available?'Wallet eligible.':'No claims available.'))
   } catch(error) {
     if(v===version)report(error)
   } finally { buttons() }
@@ -148,11 +152,11 @@ el('connect').onclick=async()=>{
   } catch(error) { report(error) }
   finally { connecting=false; buttons() }
 }
-el('claim').onclick=async()=>{
-  if(el('claim').disabled)return
+for(const key of Object.keys(pools))el(key).onclick=async()=>{
+  if(el(key).disabled)return
   submitting=true
   buttons()
-  const v=version, {account,nextId}=ready
+  const v=version, {account,groups}=ready
   const {rpc,identity,guard}=session(v)
   try {
     status('Checking claim…')
@@ -161,11 +165,9 @@ el('claim').onclick=async()=>{
     for(let attempt=0;attempt<2;attempt++) {
       const fresh=await snapshot(rpc,deployment,proofs,account,selected)
       guard()
-      check(!fresh.reason,fresh.reason)
-      check(nextId===fresh.nextId,'Next place changed. Refresh to review.')
-      tx={from:account,to:deployment.contract,value:'0x0',data:claimData(fresh.proof)}
+      check(groups[key].nextId===fresh.groups[key].nextId,'Next place changed. Refresh to review.')
       await identity(account)
-      await rpc('eth_call',[tx,fresh.block])
+      tx=await simulate(rpc,deployment,account,fresh,key)
       const head=await rpc('eth_blockNumber')
       await identity(account)
       guard()
@@ -176,7 +178,7 @@ el('claim').onclick=async()=>{
     // Keep the returned hash even if a wallet event invalidates the current view.
     const result=await provider.request({method:'eth_sendTransaction',params:[{...tx,chainId:chain}]})
     check(hash(result),'Wallet did not return a transaction hash. Check wallet history.')
-    pending={tx:result,account}
+    pending={tx:result,account,key}
     show('tx','Pending claim transaction · '+result)
     await refresh()
   } catch(error) {

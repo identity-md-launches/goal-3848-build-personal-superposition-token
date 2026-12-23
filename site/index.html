@@ -16,9 +16,9 @@
 <section aria-label="Place viewer">
 <form id="browse">
 <button id="prev" type="button" aria-label="Previous place" disabled>←</button>
-<label>Place <input id="number" inputmode="numeric" required pattern="[0-9]{1,4}" maxlength="4" value="1"></label> / 3000
-<button>View</button>
-<button id="next" type="button" aria-label="Next place">→</button>
+<label>Place <input id="number" disabled inputmode="numeric" required pattern="[0-9]{1,4}" maxlength="4" value="1"></label> / 3000
+<button disabled>View</button>
+<button id="next" disabled type="button" aria-label="Next place">→</button>
 </form>
 <div class="ticket">
 <div class="ticker"><b>P$T*</b> · $PLACE 1 · $CURRENT unavailable</div>
@@ -36,8 +36,11 @@
 </section>
 <section aria-label="Claim">
 <h2>Claim a place</h2>
-<p>One per eligible wallet. Claims bind the next available place, regardless of the ID you view.</p>
-<button disabled id="claim">Claim next place</button>
+<p>Claim once per eligible group. You get your group’s next free place. No proof reserves a place, including the one you view.</p>
+<div id="claim">
+<button disabled id="individuals">Individuals · Claim next place</button>
+<button disabled id="organisations">Organisations · Claim next place</button>
+</div>
 <p class="fee">0 ETH + Sepolia network gas</p>
 <div role="status" id="status">Checking deployment and proofs…</div>
 <p id="account"></p>
@@ -46,6 +49,6 @@
 <details><summary>Deployment receipt</summary><pre id="deployment">Unavailable</pre></details>
 </section>
 </div>
-<footer>UNBOUND means unclaimed. BOUND preserves the original claimant even after transfer. The SHA-256 receipt covers the downloaded JSON. No live quote or mesh source is connected.</footer>
+<footer>Founder #1–60 · Individuals #61–1530 · Organisations #1531–3000. Founder places were allocated at deployment. UNBOUND means unclaimed. BOUND preserves the original claimant even after transfer. The SHA-256 receipt covers the downloaded JSON. No live quote or mesh source is connected.</footer>
 </main>
 </html>

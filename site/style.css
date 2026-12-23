@@ -10,8 +10,9 @@ button,a,summary,select{cursor:pointer}
 button:hover:enabled,a:hover{box-shadow:0 0 0 2px currentColor}
 :focus-visible{outline:3px solid #b74618;outline-offset:2px}
 button:disabled{cursor:default;opacity:.68}
-#connect,#claim{background:#103d36;color:white;font-weight:600}
-#claim{width:100%;padding:14px;margin-top:10px}
+#connect,#claim button{background:#103d36;color:white;font-weight:600}
+#claim{display:grid;gap:8px;margin-top:10px}
+#claim button{width:100%;padding:10px}
 h1{font:normal clamp(36px,6vw,76px)/1 Georgia,serif;letter-spacing:-.045em;margin:6vh 0 12px}
 h2{font:normal 28px/1.16 Georgia,serif;margin:0}
 p{margin:10px 0}
@@ -56,7 +57,9 @@ dl{display:grid;grid-template-columns:36% 64%;font-size:14px}
   .grid{gap:10px}
   section{display:contents}
   form{order:-3}
-  #claim{order:-2;padding:10px}
+  #claim{order:-2}
+  section[aria-label="Claim"]>h2,section[aria-label="Claim"]>p:first-of-type{order:-3}
+  #status{order:-1}
   .fee{order:-1;margin:0}
   .ticket{overflow-wrap:anywhere}
   .grid>*{min-width:0;overflow-wrap:anywhere}
