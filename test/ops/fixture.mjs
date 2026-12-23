@@ -1,4 +1,5 @@
 // A synthetic chain held in memory. Nothing here came from a network; the RPC host in the tests does not exist.
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,28 +16,47 @@ export const DEPLOYER = `0x${'de'.repeat(20)}`;
 export const STRANGER = `0x${'57'.repeat(20)}`;
 const SALT = topicUint(7);
 const NONCE = 5;
-const ARGS = SEPOLIA.root.slice(2) + wordAddress(TREASURY);
+const ARGS = SEPOLIA.root.slice(2);
 export const hash = (text) => keccakText(`synthetic ${text}`);
 const hex = (n) => `0x${n.toString(16)}`;
 
 const zeros = '00'.repeat(32);
+/** Shaped like the build of Place(bytes32 root_): one immutable, the root, in two places. The code itself is made up. */
 export const artifact = () => ({
-  abi: [{ type: 'constructor', inputs: [{ type: 'bytes32' }, { type: 'address' }] }],
+  abi: [{ type: 'constructor', inputs: [{ name: 'root_', type: 'bytes32' }] }],
+  metadata: { settings: { compilationTarget: { 'src/Place.sol': 'Place' } } },
   bytecode: { object: '0x6080604052aabbcc' },
   deployedBytecode: {
-    object: `0x6001${zeros}6002${zeros}6003${zeros}00`,
-    immutableReferences: { 11: [{ start: 2, length: 32 }, { start: 36, length: 32 }], 12: [{ start: 70, length: 32 }] },
+    object: `0x6001${zeros}6002${zeros}00`,
+    immutableReferences: { 31: [{ start: 2, length: 32 }, { start: 36, length: 32 }] },
   },
 });
 const root = SEPOLIA.root.slice(2);
-export const goodCode = `0x6001${root}6002${root}6003${wordAddress(TREASURY)}00`;
+export const goodCode = `0x6001${root}6002${root}00`;
 
-/** mode: 'direct', 'create2' or 'create'. `edit(chain)` may change anything before it is served. */
-export function chain(mode = 'direct', edit = () => {}) {
+export const abiText = (value) => {
+  const bytes = Buffer.from(value);
+  return `0x${wordUint(32)}${wordUint(bytes.length)}${bytes.toString('hex').padEnd(Math.ceil(bytes.length / 32) * 64, '0')}`;
+};
+export const metadata = (contract, id, change = {}) => JSON.stringify({
+  id, chainId: SEPOLIA.chainId, collection: contract, name: `place #${id}`, tile: null, address: null, words: null,
+  $PLACE: 1, bound_key: null, ...change,
+});
+export const sha256 = (text) => `0x${createHash('sha256').update(text).digest('hex')}`;
+/** Serve `text` as the metadata of `id`, with the receipt that matches it. */
+export function serveMetadata(calls, id, text) {
+  calls[encodeCall('tokenURI(uint256)', wordUint(id))] = abiText(`data:application/json;base64,${Buffer.from(text).toString('base64')}`);
+  calls[encodeCall('receiptOf(uint256)', wordUint(id))] = sha256(text);
+}
+
+/** mode: 'direct', 'create2', 'create2 trailing' (made with one word too many) or 'create'. `edit(chain)` may change anything before it is served. */
+export function chain(kind = 'direct', edit = () => {}) {
+  const [mode, trailing] = kind.split(' ');
+  const args = ARGS + (trailing ? '00'.repeat(32) : '');
   const contract = {
     direct: () => createAddress(DEPLOYER, NONCE),
     create: () => createAddress(FACTORY, NONCE),
-    create2: () => create2Address(FACTORY, SALT, artifact().bytecode.object + ARGS),
+    create2: () => create2Address(FACTORY, SALT, artifact().bytecode.object + args),
   }[mode]();
   const direct = mode === 'direct';
   const txHash = hash('tx');
@@ -47,15 +67,26 @@ export function chain(mode = 'direct', edit = () => {}) {
     [encodeCall('totalSupply()')]: topicUint(3000),
     [encodeCall('balanceOf(address)', wordAddress(contract))]: topicUint(3000),
     [encodeCall('merkleRoot()')]: SEPOLIA.root,
+    [encodeCall('name()')]: abiText('place'),
+    [encodeCall('symbol()')]: abiText('P$T'),
+    [encodeCall('treasury()')]: topicAddress(TREASURY),
+    [encodeCall('nextId()')]: topicUint(1),
+    [encodeCall('claimed(address)', wordAddress(TREASURY))]: topicUint(0),
   };
-  for (const id of [1, 2, 1500, 2999, 3000]) calls[encodeCall('ownerOf(uint256)', wordUint(id))] = topicAddress(contract);
+  for (const id of ['01ffc9a7', '80ac58cd', '5b5e139f', '2a55205a', 'ffffffff']) {
+    calls[encodeCall('supportsInterface(bytes4)', id.padEnd(64, '0'))] = topicUint(id === 'ffffffff' ? 0 : 1);
+  }
+  for (const id of [1, 2, 1500, 2999, 3000]) {
+    calls[encodeCall('ownerOf(uint256)', wordUint(id))] = topicAddress(contract);
+    serveMetadata(calls, id, metadata(contract, id));
+  }
 
   const c = {
     contract,
     creation: {
       direct: undefined,
       create: { method: 'create', creator: FACTORY, nonce: NONCE },
-      create2: { method: 'create2', creator: FACTORY, salt: SALT, constructorArgs: `0x${ARGS}` },
+      create2: { method: 'create2', creator: FACTORY, salt: SALT, constructorArgs: `0x${args}` },
     }[mode],
     factory: direct ? undefined : FACTORY,
     chainId: hex(SEPOLIA.chainId),
@@ -63,7 +94,7 @@ export function chain(mode = 'direct', edit = () => {}) {
     head: hex(200),
     tx: {
       hash: txHash, from: DEPLOYER, to: direct ? null : FACTORY, nonce: hex(NONCE), blockHash, blockNumber: hex(100),
-      transactionIndex: '0x1', input: direct ? artifact().bytecode.object + ARGS : '0x12345678',
+      transactionIndex: '0x1', input: direct ? artifact().bytecode.object + args : '0x12345678',
     },
     receipt: {
       ...place, from: DEPLOYER, to: direct ? null : FACTORY, status: '0x1', contractAddress: direct ? contract : null,
@@ -137,7 +168,7 @@ export function workspace(c, { artifactJson = artifact(), treeJson = tree(), ext
   mkdirSync(join(site, 'assets'), { recursive: true });
   writeFileSync(join(site, 'index.html'), '<!doctype html><title>fixture</title>');
   writeFileSync(join(site, 'assets', 'app.js'), 'export {};');
-  writeFileSync(join(site, 'deployment.json'), '{"placeholder":true}');
+  for (const name of ['deployment.json', 'receipt.json']) writeFileSync(join(site, name), '{"placeholder":true}');
   const out = join(dir, 'release', 'sepolia');
   const argv = [
     '--rpc-url', 'https://rpc.fixture.invalid', '--tx', c.tx?.hash ?? hash('tx'), '--contract', c.contract,

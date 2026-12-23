@@ -19,8 +19,6 @@ interface IERC721ReceiverLocal {
 
 contract PlaceCollectionHarness is PlaceAccounts {
     mapping(uint256 => address) private _owner;
-    mapping(uint256 => address) private _claimant;
-    mapping(uint256 => uint256) private _epoch;
 
     event Transfer(address indexed from, address indexed to, uint256 indexed id);
 
@@ -29,28 +27,20 @@ contract PlaceCollectionHarness is PlaceAccounts {
         return _owner[id];
     }
 
-    function claimantOf(uint256 id) public view override returns (address) {
-        return _claimant[id];
-    }
-
-    function ownershipEpoch(uint256 id) public view override returns (uint256) {
-        return _epoch[id];
-    }
-
     function mintUnbound(uint256 id, address to) external {
         require(id != 0 && _owner[id] == address(0), "minted");
         _checkRecipient(id, to);
         _owner[id] = to;
-        _epoch[id] = 1;
+        ownershipEpoch[id] = 1;
         emit Transfer(address(0), to, id);
     }
 
     function claim(uint256 id, address to) external {
-        require(_owner[id] == msg.sender && _claimant[id] == address(0), "cannot claim");
+        require(_owner[id] == msg.sender && claimantOf[id] == address(0), "cannot claim");
         _checkRecipient(id, to);
         _owner[id] = to;
-        _claimant[id] = msg.sender;
-        ++_epoch[id];
+        claimantOf[id] = msg.sender;
+        ++ownershipEpoch[id];
         emit Transfer(msg.sender, to, id);
         _activateAccount(id);
         if (to.code.length != 0) {
@@ -63,10 +53,10 @@ contract PlaceCollectionHarness is PlaceAccounts {
     }
 
     function transferFrom(address from, address to, uint256 id) external {
-        require(_owner[id] == from && msg.sender == from && _claimant[id] != address(0), "unauthorized");
+        require(_owner[id] == from && msg.sender == from && claimantOf[id] != address(0), "unauthorized");
         _checkRecipient(id, to);
         _owner[id] = to;
-        ++_epoch[id];
+        ++ownershipEpoch[id];
         emit Transfer(from, to, id);
         if (to.code.length != 0) {
             require(
@@ -80,7 +70,7 @@ contract PlaceCollectionHarness is PlaceAccounts {
     function disable(uint256 id) external {
         require(msg.sender == _owner[id], "unauthorized");
         _owner[id] = address(0);
-        ++_epoch[id];
+        ++ownershipEpoch[id];
     }
 
     function activateAgain(uint256 id) external {
@@ -188,7 +178,7 @@ contract PlaceAccountsTest {
         PlaceAccount.Binding memory b = account.binding();
         require(b.tokenChainId == block.chainid && b.accountChainId == block.chainid, "chains");
         require(b.collection == address(c) && b.tokenId == 1 && b.account == predicted, "coordinates");
-        require(b.creator == address(c.accountFactory()) && b.implementation == predicted, "creator/implementation");
+        require(b.creator == address(c) && b.implementation == predicted, "creator/implementation");
         require(b.salt == c.accountSalt(1) && b.provenance == account.provenance(), "provenance");
         require(
             account.activationClaimant() == alice && account.activationOwner() == alice
@@ -204,7 +194,7 @@ contract PlaceAccountsTest {
                         address(c),
                         uint256(1),
                         predicted,
-                        address(c.accountFactory()),
+                        address(c),
                         alice,
                         alice,
                         uint256(2),
@@ -440,9 +430,9 @@ contract PlaceAccountsTest {
         require(!cycle, "cross-collection cycle");
     }
 
-    function testFactoryAuthorizationSingleActivationAndUnavailableRecipient() public {
-        (bool deployed,) = address(c.accountFactory()).call(abi.encodeWithSignature("deploy(uint256)", 1));
-        require(!deployed && c.accountOf(1).code.length == 0, "unauthorized factory deployment");
+    function testNoPublicDeploymentSingleActivationAndUnavailableRecipient() public {
+        (bool deployed,) = address(c).call(abi.encodeWithSignature("deploy(uint256)", 1));
+        require(!deployed && c.accountOf(1).code.length == 0, "unauthorized deployment");
         PlaceAccount a = _claim(1, alice);
         PlaceAccount b = _claim(2, bob);
         (bool again,) = address(c).call(abi.encodeWithSelector(c.activateAgain.selector, 1));

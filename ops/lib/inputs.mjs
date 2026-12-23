@@ -12,9 +12,19 @@ const need = (ok, message) => {
 };
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
-/** Foundry artifact -> { creation, runtime, immutables: [[{start,length}]], constructorInputs } */
+/** Foundry artifact of src/Place.sol:Place -> { creation, runtime, immutables: [[{start,length}]] } */
 export function parseArtifact(json) {
   need(isObject(json) && Array.isArray(json.abi), 'artifact: expected a Foundry artifact with an abi');
+  const target = json.metadata?.settings?.compilationTarget;
+  need(
+    isObject(target) && Object.keys(target).length === 1 && target['src/Place.sol'] === 'Place',
+    'artifact: metadata compilationTarget is not src/Place.sol:Place',
+  );
+  const constructors = json.abi.filter((e) => e?.type === 'constructor');
+  need(
+    constructors.length === 1 && constructors[0].inputs?.length === 1 && constructors[0].inputs[0]?.type === 'bytes32',
+    'artifact: the constructor is not Place(bytes32)',
+  );
   const creation = json.bytecode?.object;
   const runtime = json.deployedBytecode?.object;
   for (const [name, code] of [['bytecode', creation], ['deployedBytecode', runtime]]) {
@@ -40,12 +50,8 @@ export function parseArtifact(json) {
       return { start, length };
     });
   });
-  return {
-    creation: lower(creation),
-    runtime: lower(runtime),
-    immutables,
-    constructorInputs: json.abi.find((e) => e?.type === 'constructor')?.inputs ?? [],
-  };
+  need(immutables.length > 0, 'artifact: no immutables, but Place stores its root in one');
+  return { creation: lower(creation), runtime: lower(runtime), immutables };
 }
 
 /** Tree generator output -> { root, proofs } in lowercase, every proof recomputed against the root. */
@@ -84,7 +90,7 @@ export function parseCreation(json) {
     return { method: 'create', creator: lower(json.creator), nonce: json.nonce };
   }
   need(isBytes32(json.salt), 'creation: salt must be bytes32 (the salt CREATE2 received)');
-  need(isBytes(json.constructorArgs), 'creation: constructorArgs must be 0x hex, "0x" when there are none');
+  need(isBytes(json.constructorArgs), 'creation: constructorArgs must be 0x hex (the 32-byte root)');
   return {
     method: 'create2',
     creator: lower(json.creator),

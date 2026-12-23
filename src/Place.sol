@@ -3,11 +3,13 @@ pragma solidity 0.8.26;
 
 import {Encoding} from "./collection/Encoding.sol";
 
+import {PlaceAccounts} from "./accounts/PlaceAccounts.sol";
+
 interface IPlaceReceiver {
     function onERC721Received(address operator, address from, uint256 id, bytes calldata data) external returns (bytes4);
 }
 
-contract Place {
+contract Place is PlaceAccounts {
     string public constant name = "place";
     string public constant symbol = "P$T";
     address public constant treasury = 0x4e0fA57Bde726079356537E2F34d671E9F41ADbc;
@@ -15,8 +17,6 @@ contract Place {
     bytes32 public immutable merkleRoot;
     uint256 public nextId = 1;
     mapping(address => bool) public claimed;
-    mapping(uint256 => address) public claimantOf;
-    mapping(uint256 => uint256) public ownershipEpoch;
     mapping(uint256 => address) private owners;
     mapping(address => uint256) private balances;
     mapping(uint256 => address) private approvals;
@@ -76,6 +76,7 @@ contract Place {
         claimantOf[id] = msg.sender;
         nextId = id + 1;
         _move(address(this), msg.sender, id);
+        _activateAccount(id);
         emit Claimed(msg.sender, id);
         _receive(msg.sender, address(this), id, "");
         claiming = false;
@@ -86,7 +87,7 @@ contract Place {
         return balances[account];
     }
 
-    function ownerOf(uint256 id) public view returns (address) {
+    function ownerOf(uint256 id) public view override returns (address) {
         if (id == 0 || id > totalSupply) revert InvalidId();
         // Only a successful claim materializes an owner slot. Tokens cannot burn.
         address owner = owners[id];
@@ -134,17 +135,14 @@ contract Place {
 
     function _move(address from, address to, uint256 id) private {
         if (to == address(0) || to == address(this)) revert InvalidAddress();
+        _checkRecipient(id, to);
         delete approvals[id];
         --balances[from];
         ++balances[to];
         owners[id] = to;
         ++ownershipEpoch[id];
         emit Transfer(from, to, id);
-        _onOwnershipChange(from, to, id);
     }
-
-    /// Override for account activation and cycle rejection before receiver callbacks.
-    function _onOwnershipChange(address from, address to, uint256 id) internal virtual {}
 
     function _receive(address to, address from, uint256 id, bytes memory data) private {
         if (

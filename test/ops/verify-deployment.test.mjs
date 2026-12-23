@@ -5,12 +5,15 @@ import { existsSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSy
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { encodeCall, topicAddress, topicUint, wordAddress, wordUint } from '../../ops/lib/evm.mjs';
+import { createAddress, encodeCall, topicAddress, topicUint, wordAddress, wordUint } from '../../ops/lib/evm.mjs';
 import { keccakHex, keccakText } from '../../ops/lib/keccak.mjs';
 import { READ_METHODS } from '../../ops/lib/rpc.mjs';
-import { SEPOLIA } from '../../ops/lib/verify.mjs';
+import { writeRelease } from '../../ops/lib/package.mjs';
+import { SEPOLIA, nameImmutables } from '../../ops/lib/verify.mjs';
 import { main } from '../../ops/verify-deployment.mjs';
-import { DEPLOYER, FACTORY, STRANGER, TREASURY, artifact, chain, goodCode, hash, tree, workspace } from './fixture.mjs';
+import {
+  DEPLOYER, FACTORY, STRANGER, TREASURY, abiText, artifact, chain, goodCode, hash, metadata, serveMetadata, sha256, tree, workspace,
+} from './fixture.mjs';
 
 const readJson = (...path) => JSON.parse(readFileSync(join(...path), 'utf8'));
 
@@ -21,7 +24,9 @@ async function run(c, options = {}, mutateArgs = (a) => a) {
   const messages = [];
   const say = (m) => messages.push(m);
   const code = await main(argv, { makeRpc: () => c.rpc, log: say, warn: say });
-  assert.equal(readFileSync(join(w.site, 'deployment.json'), 'utf8'), '{"placeholder":true}');
+  for (const name of ['deployment.json', 'receipt.json']) {
+    assert.equal(readFileSync(join(w.site, name), 'utf8'), '{"placeholder":true}');
+  }
   assert.equal(existsSync(join(w.site, 'proofs.json')), false);
   return { ...w, code, text: messages.join('\n') };
 }
@@ -46,15 +51,17 @@ for (const mode of ['direct', 'create2', 'create']) {
     assert.deepEqual(readJson(r.out, 'site/deployment.json'), deployment);
     assert.deepEqual(readJson(r.out, 'site/proofs.json'), { root: SEPOLIA.root, proofs: { [TREASURY.toLowerCase()]: [] } });
     assert.deepEqual(readJson(r.out, 'evidence/receipt.json'), c.receipt);
+    assert.deepEqual(readFileSync(join(r.out, 'site/receipt.json')), readFileSync(join(r.out, 'evidence/receipt.json')));
     const evidence = readJson(r.out, 'evidence/evidence.json');
     for (const [key, value] of Object.entries(deployment)) assert.equal(evidence[key], value);
     assert.equal(evidence.blockHash, c.block.hash);
-    assert.ok(evidence.checks.length > 40 && evidence.checks.every((x) => x.ok));
+    assert.ok(evidence.checks.length > 70 && evidence.checks.every((x) => x.ok));
     assert.equal(evidence.creation.mode, mode === 'direct' ? 'direct' : 'factory');
     assert.equal(evidence.creation.initCodeVerified, mode !== 'create');
-    assert.deepEqual(evidence.immutables.map((i) => i.value), [SEPOLIA.root, topicAddress(TREASURY)]);
+    assert.deepEqual(evidence.immutables.map((i) => i.value), [SEPOLIA.root]);
+    assert.deepEqual(evidence.contentReceipts.map((x) => [x.id, x.sha256]), [1, 2, 1500, 2999, 3000].map((id) => [id, sha256(metadata(c.contract, id))]));
     assert.equal(evidence.explorer.transaction, `https://sepolia.etherscan.io/tx/${c.tx.hash}`);
-    assert.deepEqual(Object.keys(evidence.siteSha256), ['assets/app.js', 'deployment.json', 'index.html', 'proofs.json']);
+    assert.deepEqual(Object.keys(evidence.siteSha256), ['assets/app.js', 'deployment.json', 'index.html', 'proofs.json', 'receipt.json']);
     const index = readFileSync(join(r.out, 'site/index.html'));
     assert.equal(evidence.siteSha256['index.html'], createHash('sha256').update(index).digest('hex'));
     assert.deepEqual(readdirSync(join(r.dir, 'release')), ['sepolia'], 'no staging directory is left');
@@ -98,6 +105,9 @@ const REFUSALS = [
   ['a nonce that does not make the address', 'direct', (c) => { c.tx.nonce = '0x9'; }, /FAIL creation\.derived-address/],
   ['creation code from another build', 'direct', (c) => { c.tx.input = `0xff${c.tx.input.slice(4)}`; }, /FAIL creation\.initcode/],
   ['missing constructor arguments', 'direct', (c) => { c.tx.input = c.tx.input.slice(0, -64); }, /FAIL creation\.constructor-args/],
+  ['another constructor root', 'direct', (c) => { c.tx.input = c.tx.input.slice(0, -64) + hash('root').slice(2); }, /FAIL creation\.constructor-args/],
+  ['one trailing byte after the root', 'direct', (c) => { c.tx.input += '00'; }, /FAIL creation\.constructor-args/],
+  ['a trailing word after the root', 'direct', (c) => { c.tx.input += wordAddress(TREASURY); }, /FAIL creation\.constructor-args/],
   ['a collection that already existed', 'direct', (c) => { c.parentCode[c.contract] = goodCode; }, /FAIL creation\.no-code-before/],
   ['a factory transaction without factory inputs', 'create2', (c) => { c.creation = undefined; }, /FAIL creation\.mode/],
   ['factory inputs for a direct creation', 'direct', (c) => {
@@ -107,7 +117,8 @@ const REFUSALS = [
   ['a transaction to another factory', 'create2', (c) => { c.tx.to = c.receipt.to = STRANGER; }, /FAIL creation\.factory/],
   ['a creator that is not the factory', 'create2', (c) => { c.creation.creator = STRANGER; }, /FAIL creation\.issuer/],
   ['another CREATE2 salt', 'create2', (c) => { c.creation.salt = topicUint(8); }, /FAIL creation\.derived-address/],
-  ['other CREATE2 constructor arguments', 'create2', (c) => { c.creation.constructorArgs = `0x${'00'.repeat(64)}`; }, /FAIL creation\.derived-address/],
+  ['other CREATE2 constructor arguments', 'create2', (c) => { c.creation.constructorArgs = hash('root'); }, /FAIL creation\.constructor-args[^]*FAIL creation\.derived-address/],
+  ['a trailing word in the CREATE2 arguments, even when the address follows from it', 'create2 trailing', () => {}, /^FAIL creation\.constructor-args[^\n]*\nNo release/],
   ['a factory without code', 'create2', (c) => { delete c.code[FACTORY]; }, /FAIL creation\.factory-is-contract/],
   ['another factory nonce', 'create', (c) => { c.creation.nonce = 6; }, /FAIL creation\.derived-address/],
   ['a factory nonce spent in an earlier block', 'create', (c) => { c.nonces[c.block.parentHash] = '0x6'; }, /FAIL creation\.nonce-used-in-block/],
@@ -131,6 +142,36 @@ const REFUSALS = [
     c.code[c.contract] = goodCode.replace(SEPOLIA.root.slice(2), 'ab'.repeat(32));
   }, /FAIL code\.matches-build: .*two values/],
 
+  ['an immutable that is not the root', 'create', (c) => {
+    c.code[c.contract] = goodCode.replaceAll(SEPOLIA.root.slice(2), 'ab'.repeat(32));
+  }, /FAIL code\.immutables/],
+
+  ['another name', 'direct', returns('name()', abiText('Place')), /FAIL state\.name/],
+  ['another symbol', 'direct', returns('symbol()', abiText('PST')), /FAIL state\.symbol/],
+  ['a badly padded string', 'direct', returns('name()', `${abiText('place').slice(0, -2)}01`), /FAIL state\.name: .*padding/],
+  ['another treasury', 'direct', returns('treasury()', topicAddress(STRANGER)), /FAIL state\.treasury/],
+  ['a next id after a claim', 'direct', returns('nextId()', topicUint(2)), /FAIL state\.next-id/],
+  ['a member who already claimed', 'direct', returns('claimed(address)', topicUint(1), wordAddress(TREASURY)), /FAIL state\.unclaimed-0x4e0f/],
+  ['a missing ERC-2981 interface', 'direct', returns('supportsInterface(bytes4)', topicUint(0), '2a55205a'.padEnd(64, '0')), /FAIL state\.interface-0x2a55205a/],
+  ['an answer of yes to every interface', 'direct', returns('supportsInterface(bytes4)', topicUint(1), 'f'.repeat(8).padEnd(64, '0')), /FAIL state\.interface-0xffffffff/],
+
+  ['a receipt of other metadata', 'direct', returns('receiptOf(uint256)', sha256('x'), wordUint(3000)), /^FAIL state\.content-receipt-3000[^\n]*\nNo release/],
+  ['a Keccak-256 content receipt', 'direct', (c) => returns('receiptOf(uint256)', keccakText(metadata(c.contract, 1)), wordUint(1))(c), /FAIL state\.content-receipt-1:/],
+  ['metadata bytes that differ only in whitespace', 'direct', (c) => {
+    const { [encodeCall('receiptOf(uint256)', wordUint(1))]: receipt } = c.calls;
+    serveMetadata(c.calls, 1, `${metadata(c.contract, 1)} `);
+    returns('receiptOf(uint256)', receipt, wordUint(1))(c);
+  }, /FAIL state\.content-receipt-1:/],
+  ...[
+    { id: 2 }, { chainId: 1 }, { collection: STRANGER }, { name: 'place #2' }, { $PLACE: 2 }, { bound_key: TREASURY }, { extra: 1 }, { words: undefined },
+  ].map((change) => [
+    `metadata with ${Object.keys(change)[0]} ${Object.values(change)[0]}, though its receipt matches`, 'direct',
+    (c) => serveMetadata(c.calls, 1, metadata(c.contract, 1, change)), /^FAIL state\.metadata-1:[^\n]*\nNo release/,
+  ]),
+  ['metadata that is not JSON', 'direct', (c) => serveMetadata(c.calls, 1500, 'place'), /FAIL state\.metadata-1500: .*got error/],
+  ['a token URI that is not base64 JSON', 'direct', returns('tokenURI(uint256)', abiText('https://example.org/1'), wordUint(1)), /FAIL state\.metadata-1: .*not base64 JSON/],
+  ['base64 a lenient decoder would accept', 'direct', returns('tokenURI(uint256)', abiText('data:application/json;base64,e3 0='), wordUint(1)), /FAIL state\.metadata-1: .*not canonical/],
+
   ['the wrong supply', 'direct', returns('totalSupply()', topicUint(2999)), /FAIL state\.total-supply/],
   ['a missing function', 'direct', returns('totalSupply()', '0x'), /FAIL state\.total-supply: .*got error/],
   ['an incomplete inventory', 'direct', (c) => returns('balanceOf(address)', topicUint(2999), wordAddress(c.contract))(c), /FAIL state\.inventory/],
@@ -151,6 +192,54 @@ const REFUSALS = [
 for (const [name, mode, edit, check] of REFUSALS) {
   test(`refuses ${name}, with no output`, () => refuses(chain(mode, edit), check));
 }
+
+test('refuses a reorg that moves or drops the receipt during verification', async () => {
+  for (const later of [null, 'moved']) {
+    const c = chain();
+    const { rpc } = c;
+    let reads = 0;
+    c.rpc = async (method, params) => {
+      const value = await rpc(method, params);
+      if (method !== 'eth_getTransactionReceipt' || ++reads === 1) return value;
+      return later && { ...value, blockHash: hash(later) };
+    };
+    await refuses(c, /^FAIL receipt\.still-in-block[^\n]*\nNo release/);
+  }
+});
+
+test('every state read is pinned to the hash of the receipt block or its parent', async () => {
+  const c = chain('create');
+  const r = await run(c);
+  assert.equal(r.code, 0, r.text);
+  const calls = c.seen.filter(([method]) => method === 'eth_call');
+  assert.ok(calls.length > 40);
+  for (const [, params] of calls) assert.deepEqual(params[1], { blockHash: c.receipt.blockHash, requireCanonical: true });
+  rmSync(r.dir, { recursive: true });
+});
+
+test('immutables are named by known values; unknown, repeated or rootless sets fail', () => {
+  const { contract } = chain();
+  const name = (...values) => nameImmutables(values.map((value) => ({ offsets: [0], value })), { profile: SEPOLIA, contract });
+  const chainId = topicUint(SEPOLIA.chainId);
+  const factory = topicAddress(createAddress(contract, 1));
+  assert.deepEqual(name(SEPOLIA.root).named, [{ name: 'merkleRoot', offsets: [0], value: SEPOLIA.root }]);
+  assert.deepEqual(name(factory, SEPOLIA.root, chainId).named.map((i) => i.name), ['accountFactory', 'merkleRoot', 'accountDeploymentChainId']);
+  assert.equal(name(factory, SEPOLIA.root, chainId).ok, true);
+  for (const bad of [[], [chainId], [SEPOLIA.root, SEPOLIA.root], [SEPOLIA.root, topicUint(1)]]) assert.equal(name(...bad).ok, false);
+});
+
+test('the packager refuses failed evidence and a foreign receipt', () => {
+  const c = chain();
+  const w = workspace(c);
+  const deployment = { transactionHash: c.tx.hash };
+  const write = (checks, receipt = c.receipt) =>
+    writeRelease({ site: w.site, out: w.out, tree: tree(), receipt, deployment, evidence: { checks } });
+  assert.throws(() => write([]), /no complete pass/);
+  assert.throws(() => write([{ ok: true }, { ok: false }]), /no complete pass/);
+  assert.throws(() => write([{ ok: true }], { transactionHash: hash('x') }), /not of the verified transaction/);
+  assert.equal(existsSync(join(w.dir, 'release')), false);
+  rmSync(w.dir, { recursive: true });
+});
 
 test('--deployer and --creator are enforced when given', async () => {
   await refuses(chain(), /FAIL creation\.deployer/, { extra: ['--deployer', STRANGER] });
@@ -187,8 +276,15 @@ const BAD_INPUT = [
   [/tree: not readable JSON/, { treeJson: '{' }],
   [/bytecode.object is missing or empty/, editArtifact((a) => { a.bytecode.object = '0x'; })],
   [/not linked 0x hex/, editArtifact((a) => { a.bytecode.object = `0x60__$${'a'.repeat(34)}$__`; })],
-  [/outside the runtime code/, editArtifact((a) => { a.deployedBytecode.immutableReferences[12][0].start = 90; })],
-  [/not a zero placeholder/, editArtifact((a) => { a.deployedBytecode.immutableReferences[12][0].start = 0; })],
+  [/outside the runtime code/, editArtifact((a) => { a.deployedBytecode.immutableReferences[31][0].start = 90; })],
+  [/not a zero placeholder/, editArtifact((a) => { a.deployedBytecode.immutableReferences[31][0].start = 0; })],
+  [/no immutables/, editArtifact((a) => { a.deployedBytecode.immutableReferences = {}; })],
+  [/constructor is not Place\(bytes32\)/, editArtifact((a) => { a.abi[0].inputs.push({ type: 'address' }); })],
+  [/constructor is not Place\(bytes32\)/, editArtifact((a) => { a.abi = []; })],
+  [/compilationTarget is not src\/Place\.sol:Place/, editArtifact((a) => {
+    a.metadata.settings.compilationTarget = { 'test/Place.sol': 'Place' };
+  })],
+  [/compilationTarget is not src\/Place\.sol:Place/, editArtifact((a) => { delete a.metadata; })],
   [/does not lead to the root/, { treeJson: { ...tree(), proofs: { [TREASURY]: [hash('x')] } } }],
   [/appears twice/, { treeJson: { ...tree(), proofs: { [TREASURY]: [], [TREASURY.toLowerCase()]: [] } } }],
   [/no proofs/, { treeJson: { ...tree(), proofs: {} } }],

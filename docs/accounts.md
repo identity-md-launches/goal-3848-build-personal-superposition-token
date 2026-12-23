@@ -1,28 +1,20 @@
 # P$T place accounts
 
-This module provides one non-proxy token-bound wallet for each claimed place. It is self-contained Solidity 0.8.26, SPDX MIT, with no imported packages, registry, deployment, PDS login, DID assumption, or transfer fee. `test/accounts/PlaceAccounts.t.sol` supplies a minimal collection harness; it is not the launch ERC-721 or the allowlist implementation.
+Deploy only `Place(bytes32 root_)`. The collection inherits `PlaceAccounts` and creates one concrete `PlaceAccount` on each successful claim. The Sepolia simulation uses chain 11155111, root `0x2d28386345be0603e2ca44176202d283b31533202b8070b80db670540dea8bb8`, sole member `0x4e0fA57Bde726079356537E2F34d671E9F41ADbc` and proof `[]`. No factory, registry, admin or public account creation step is required.
 
 ## Collection integration
 
-Inherit `PlaceAccounts` and implement exactly these public views:
+All 3,000 places start in collection inventory. Before claim, `ownerOf(id)` is Place, `claimantOf(id)` and `ownershipEpoch(id)` are zero, and no wallet has been created. The two public mappings live in the mixin. Their getter signatures are unchanged.
 
-| View | Required meaning |
-| --- | --- |
-| `ownerOf(uint256)` | Current transferable ERC-721 seat owner; revert or return zero when burned/unavailable. |
-| `claimantOf(uint256)` | Original claim key, set once and retained across transfer or burn. Zero before claim. This is history, never account authority. |
-| `ownershipEpoch(uint256)` | Nonzero after mint and incremented on **every** ownership transition, including claim, transfer, recovery, and burn. Never reset on transfer back. |
+`accountOf(id)` predicts the CREATE2 address using Place as deployer. The salt is returned by `accountSalt(id)`. Hash the concatenation of the exact compiled PlaceAccount creation code and `abi.encode(accountDeploymentChainId, address(place), id, salt)` for the initcode hash. The immutable deployment chain keeps predictions stable across chain ID changes. Prediction alone proves neither valid inventory nor control. Use IDs 1 through 3000 and check `isAccountActive(id)` before sending assets. A claim on another chain ID reverts.
 
-For every claim and transfer, call `_checkRecipient(id, to)` **before** changing the owner. For a claim, then set the owner, original claimant, and incremented epoch; call `_activateAccount(id)` exactly once; only then invoke `onERC721Received` for a contract recipient. For a transfer, update owner and epoch before the receiver callback. The test harness follows this order. A collection that supports approval-based transfers must call `_checkRecipient` on those paths too. A collection that supports recovery or burn must increment the epoch and retain `claimantOf`; a disabled account reports unavailable control without erasing its binding.
-
-The host collection deploys its own `PlaceAccountFactory` in the mixin constructor. Only that collection can call `deploy(id)`. The factory computes CREATE2 addresses from its immutable chain, collection, ID, salt, and account creation code. `accountOf(id)` returns the same predicted address before and after activation, independent of the claimant, transaction sender, or recipient. `isAccountActive(id)` is true after activation. Deployment reverts if repeated or if the live chain ID differs from the collection's deployment chain. The factory is a collection-owned deployer, not an ERC-6551 registry.
-
-The drop on Sepolia uses chain ID **11155111**. This module has no treasury, allowlist, or root logic. The collection owns those concerns. A later mainnet collection would create its own factory and accounts on chain ID 1; Sepolia account addresses and signatures do not carry over. Never point a mainnet collection at a Sepolia factory.
+On claim, Place records the claimant once. Every move checks recipient ancestry before updating approvals, balances, owner and epoch. Claim increments the epoch to one, then activation rechecks ancestry, deploys the wallet and emits `AccountActivated`. Place emits `Claimed` before invoking the receiver. The receiver can use the wallet or transfer the seat onward, but cannot reenter claim. Rejection rolls back the entire claim including wallet creation and any onward transfer. Later transfers increment the epoch even for self-transfers. They leave the wallet address, original claimant and receipt bytes intact.
 
 ## Public interfaces and compatibility
 
 `PlaceAccount` implements the ERC-6551 account signatures `token()`, `state()`, and `isValidSigner(address,bytes)`, plus the ERC-6551 executable signature `execute(address,uint256,bytes,uint8)`. It supports ERC-165 discovery for those interfaces, ERC-1271, ERC-721 receiving, and ERC-1155 receiving. `execute` permits operation `0` (CALL) only. It can hold ETH, ERC-20, ERC-721, and ERC-1155 assets and pay arbitrary CALL targets. There is no delegatecall, upgrade proxy, arbitrary signer set, or external registry lookup. It is **ERC-6551-style**, not an account deployed by the canonical ERC-6551 registry; registry-based address derivation will give a different address.
 
-`token()` returns the immutable `(tokenChainId, collection, tokenId)`. `binding()` returns `(tokenChainId, collection, tokenId, accountChainId, account, creator, implementation, salt, provenance)`. Here `creator` is the collection-owned factory, `implementation` is the concrete account itself, and there is no registry. The account also exposes `activationClaimant`, `activationOwner`, `activationEpoch`, and `activationBlock`. `provenance = keccak256(abi.encode("PST_PLACE_ACCOUNT_V1", tokenChainId, collection, tokenId, account, creator, activationClaimant, activationOwner, activationEpoch, activationBlock))`. The salt is `keccak256(abi.encode("PST_PLACE_ACCOUNT_V1", tokenChainId, collection, tokenId))`.
+`token()` returns the immutable `(tokenChainId, collection, tokenId)`. `binding()` returns `(tokenChainId, collection, tokenId, accountChainId, account, creator, implementation, salt, provenance)`. Here `creator` is Place itself, `implementation` is the concrete account itself, and there is no registry. The account also exposes `activationClaimant`, `activationOwner`, `activationEpoch`, and `activationBlock`. `provenance = keccak256(abi.encode("PST_PLACE_ACCOUNT_V1", tokenChainId, collection, tokenId, account, creator, activationClaimant, activationOwner, activationEpoch, activationBlock))`. The salt is `keccak256(abi.encode("PST_PLACE_ACCOUNT_V1", tokenChainId, collection, tokenId))`.
 
 `control()` returns `(seatOwner, originalClaimant, epoch, available)`. It reports unavailable if either chain binding mismatches, the collection view reverts, or the owner, claimant, or epoch is zero. Only the current `ownerOf` seat controls execution or signatures. `claimantOf` is historical provenance and does not grant wallet authority. The separate personal identity or DID association must be implemented additively by a later component; transferring the seat does not transfer a person's identity. `owner()` returns zero when control is unavailable.
 
@@ -45,18 +37,12 @@ For an EOA owner, `signature` is 65 bytes `r || s || v` with `v` 27 or 28 and lo
 
 ## Cycle checks and limits
 
-`_checkRecipient` rejects the account's own predicted address even before creation. For active local accounts it walks `ownerOf` and verifies `claimantOf` and `ownershipEpoch`; for a foreign deployed ERC-6551-style account it reads `token()` and that collection's `ownerOf`. It rejects direct, nested, and cross-collection cycles, unavailable local control, foreign-chain bindings, and chains deeper than 32 account hops. `_activateAccount` repeats the check after claim effects to catch a cycle that became visible at activation. A recipient with no deployed code cannot be identified as someone else's predicted account; if that later becomes a local account, activation checks its then-current owner chain. Unrecognized or nonstandard foreign account contracts cannot be proven safe by this interface. The collection must keep `_checkRecipient` on every ownership-changing path; this mixin cannot intercept an ERC-721 implementation that bypasses it.
+`_checkRecipient` rejects the predicted wallet address even before creation. For active local accounts it walks the current owners and checks local activation data. For other contracts it probes `token()` and follows the reported collection's `ownerOf`. It rejects a path back to the moving token, including another wallet bound to that same token. It also rejects unavailable parents, wrong-chain descriptors and paths that fail to terminate within 32 iterations.
 
-## Offline measurements and checks
+Foreign probes have a 50,000 gas cap each. An absent, reverting or wrong-length `token()` response looks like an ordinary recipient. Undeployed code, hidden or mutable foreign bindings and later changes in foreign ownership cannot be ruled out. A local account activated later must pass its own ancestry check. Keep these checks in the shared move path and at activation.
 
-Run `forge test --match-path 'test/accounts/*' --use 0.8.26` from the repository root. No RPC, dependency install, or configuration edit is needed. The eleven tests exercise deterministic CREATE2 creation, binding and provenance, EOA and ERC-1271 owners, wrong account/token/chain domains, stale contexts, transfer away and back, signed and direct execution, replay/expiry/failure, ETH receipt and payment, disabled control, callback order, factory authorization, and direct/nested/cross-collection cycles.
+## Offline checks
 
-Unoptimized solc 0.8.26 measurements from `forge inspect <Contract> deployedBytecode` and the Foundry gas report:
+Run `forge fmt --check`, `forge test --offline` and `forge build --offline --sizes`. Tests in `test/collection` use the actual Place contract. The harness in `test/accounts` additionally exercises disabled control, repeated activation and signature edge cases. Gas metering pauses only for the exhaustive loop that simulates all 3,000 claims plus the sold-out attempt in a single test.
 
-| Contract | Runtime bytes | Creation bytes (without constructor args) | Observed gas |
-| --- | ---: | ---: | ---: |
-| `PlaceAccount` | 11,077 | 13,082 | `execute` 37,048–51,953; `executeWithSignature` 31,053–112,797 including reverting paths. |
-| `PlaceAccountFactory` | 15,123 | 15,535 | `accountOf` 12,473. |
-| Test `PlaceCollectionHarness` | 8,634 | 24,520 | Claim paths up to 2,475,717 in the report; transfer paths up to 88,732. |
-
-These are local measurements, not a launch gas budget or a production collection size. The harness's creation bytecode includes the factory's creation bytecode. Each deployed runtime remains below the 24,576-byte EVM limit. A real collection must remeasure size and gas after ERC-721, claim, and metadata integration. No Sepolia or mainnet deployment was made for this item.
+With optimized Solidity 0.8.26, Place runtime is 16,875 bytes and creation code is 17,153 bytes before the 32-byte root. That leaves 7,701 runtime bytes to the limit and 31,967 initcode bytes including the argument in the calculation. PlaceAccount runtime is 7,001 bytes. Local Forge traces show 1,669,990 gas for the singleton claim including activation. Remeasure after integrating records or changing compilation inputs. These are simulation results only.

@@ -3,7 +3,15 @@ pragma solidity 0.8.26;
 
 import {Place, IPlaceReceiver} from "../../src/Place.sol";
 
+import {PlaceAccount} from "../../src/accounts/PlaceAccount.sol";
+import {PlaceAccounts} from "../../src/accounts/PlaceAccounts.sol";
+
 interface Vm {
+    function pauseGasMetering() external;
+    function resumeGasMetering() external;
+    function expectRevert(bytes calldata) external;
+    function addr(uint256) external returns (address);
+    function sign(uint256, bytes32) external returns (uint8, bytes32, bytes32);
     function getNonce(address) external view returns (uint64);
     function computeCreateAddress(address, uint256) external pure returns (address);
     function prank(address) external;
@@ -210,6 +218,21 @@ contract PlaceTest is Fixture {
 
 contract ReceiptTest is Fixture, IPlaceReceiver {
     bool accept;
+    bool revealBinding;
+
+    function token() external view returns (uint256, address, uint256) {
+        require(revealBinding && p.ownerOf(1) == address(this));
+        return (block.chainid, address(p), 1);
+    }
+
+    function testRecheckAtActivation() public {
+        p = new Place(leaf(address(this)));
+        revealBinding = true;
+        accept = true;
+        vm.expectRevert(abi.encodeWithSelector(PlaceAccounts.InvalidAccountRecipient.selector, 1, address(this)));
+        p.claim(empty);
+        require(!p.claimed(address(this)) && p.ownerOf(1) == address(p) && !p.isAccountActive(1));
+    }
 
     function checkJson(string memory key) internal view returns (bytes32) {
         bytes memory json = abi.encodePacked(
@@ -245,8 +268,11 @@ contract ReceiptTest is Fixture, IPlaceReceiver {
             p.nextId() == 1 && !p.claimed(address(this)) && p.claimantOf(1) == address(0) && p.ownershipEpoch(1) == 0
                 && p.balanceOf(address(p)) == 3000 && p.ownerOf(1) == address(p)
         );
+        require(!p.isAccountActive(1) && p.accountOf(1).code.length == 0 && p.balanceOf(B) == 0);
         accept = true;
         require(p.claim(empty) == 1);
+        require(p.ownerOf(1) == B && p.claimantOf(1) == address(this) && p.ownershipEpoch(1) == 2);
+        require(PlaceAccount(payable(p.accountOf(1))).owner() == B);
     }
 
     function onERC721Received(address operator, address from, uint256 id, bytes calldata data)
@@ -259,6 +285,11 @@ contract ReceiptTest is Fixture, IPlaceReceiver {
         require(p.ownerOf(id) == address(this) && p.nextId() == 2 && p.claimed(address(this)));
         (bool success, bytes memory reason) = address(p).call(abi.encodeCall(Place.claim, (empty)));
         require(!success && bytes4(reason) == Place.ReentrantClaim.selector);
+        PlaceAccount wallet = PlaceAccount(payable(p.accountOf(id)));
+        require(p.isAccountActive(id) && wallet.owner() == address(this));
+        require(wallet.activationOwner() == address(this) && wallet.activationClaimant() == address(this));
+        require(wallet.activationEpoch() == 1);
+        p.transferFrom(address(this), B, id);
         return accept ? this.onERC721Received.selector : bytes4(0);
     }
 }
@@ -274,6 +305,8 @@ contract ExhaustionTest is Fixture {
         }
         p = new Place(tree[1]);
         bytes32[] memory proof = new bytes32[](12);
+        // 3000 independent claims exceed the gas budget of a single Forge test.
+        vm.pauseGasMetering();
         for (uint160 i = 4096; i <= 7096; ++i) {
             uint256 index = i;
             for (uint256 j = 0; j < 12; ++j) {
@@ -287,9 +320,11 @@ contract ExhaustionTest is Fixture {
                 p.claim(proof);
             } else {
                 require(p.claim(proof) == i - 4095);
+                require(p.isAccountActive(i - 4095));
                 require(p.ownerOf(i - 4095) == user && p.balanceOf(user) == 1);
             }
         }
+        vm.resumeGasMetering();
         require(p.nextId() == 3001 && p.totalSupply() == 3000 && p.balanceOf(address(p)) == 0);
     }
 }

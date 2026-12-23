@@ -49,6 +49,28 @@ export function asBool(word) {
   return n === 1n;
 }
 
+/** Decode return data holding one ABI string to its bytes; only the canonical encoding is accepted. */
+export function abiString(data) {
+  const size = isBytes(data) ? (data.length - 2) / 2 : 0;
+  if (size < 64 || BigInt(data.slice(0, 66)) !== 32n) throw new Error('return data is not one ABI string');
+  const length = BigInt(`0x${data.slice(66, 130)}`);
+  if (BigInt(size) !== 64n + ((length + 31n) / 32n) * 32n) throw new Error('ABI string length does not fit the return data');
+  const body = Buffer.from(data.slice(130), 'hex');
+  if (body.subarray(Number(length)).some((b) => b !== 0)) throw new Error('ABI string padding is not zero');
+  return body.subarray(0, Number(length));
+}
+
+const JSON_URI = 'data:application/json;base64,';
+/** The exact bytes inside a base64 JSON data URI; rejects anything a lenient base64 decoder would skip. */
+export function dataUriBytes(uri) {
+  const text = uri.toString('latin1');
+  if (!text.startsWith(JSON_URI)) throw new Error('token URI is not base64 JSON');
+  const encoded = text.slice(JSON_URI.length);
+  const bytes = Buffer.from(encoded, 'base64');
+  if (bytes.length === 0 || bytes.toString('base64') !== encoded) throw new Error('token URI base64 is not canonical');
+  return bytes;
+}
+
 /** Address made by CREATE from `creator` at `nonce`. */
 export function createAddress(creator, nonce) {
   let n = '80';

@@ -40,6 +40,11 @@ export function checkPackagePaths(site, out) {
 const json = (value) => `${JSON.stringify(value, null, 2)}\n`;
 
 export function writeRelease({ site, out, tree, receipt, deployment, evidence }) {
+  const { checks } = evidence;
+  if (!checks?.length || !checks.every((c) => c.ok === true)) throw new Error('package: the evidence holds no complete pass');
+  if (receipt?.transactionHash?.toLowerCase() !== deployment.transactionHash) {
+    throw new Error('package: the receipt is not of the verified transaction');
+  }
   checkPackagePaths(site, out);
   const target = resolve(out);
   mkdirSync(dirname(target), { recursive: true });
@@ -52,7 +57,12 @@ export function writeRelease({ site, out, tree, receipt, deployment, evidence })
       copyFileSync(join(site, file), to);
     }
     // Replace, never write through, a placeholder the site may ship under these names.
-    for (const [name, value] of [['proofs.json', { root: tree.root, proofs: tree.proofs }], ['deployment.json', deployment]]) {
+    const handoff = {
+      'proofs.json': { root: tree.root, proofs: tree.proofs },
+      'deployment.json': deployment,
+      'receipt.json': receipt,
+    };
+    for (const [name, value] of Object.entries(handoff)) {
       rmSync(join(packaged, name), { force: true });
       writeFileSync(join(packaged, name), json(value));
     }
