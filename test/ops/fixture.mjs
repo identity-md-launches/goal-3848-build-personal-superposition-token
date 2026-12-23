@@ -1,8 +1,8 @@
 // A synthetic chain held in memory. Nothing here came from a network; the RPC host in the tests does not exist.
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   create2Address, createAddress, encodeCall, encodeMembership, merkleRootFrom, topicAddress, topicUint, wordAddress, wordUint,
 } from '../../ops/lib/evm.mjs';
@@ -188,7 +188,9 @@ export const tree = () => ({
 
 /** A temporary workspace with the operator's files and a small site; returns paths and the argument list. */
 export function workspace(c, { artifactJson = artifact(), treeJson = tree(), extra = [] } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'pst-ops-'));
+  const scratch = fileURLToPath(new URL('../scratch/', import.meta.url));
+  mkdirSync(scratch, { recursive: true });
+  const dir = mkdtempSync(join(scratch, 'pst-ops-'));
   const put = (name, value) => {
     writeFileSync(join(dir, name), typeof value === 'string' ? value : JSON.stringify(value));
     return join(dir, name);

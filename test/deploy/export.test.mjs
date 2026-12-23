@@ -2,8 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +15,9 @@ const FOUNDER = '0x' + 'aB'.repeat(20);
 const ARGS = ROOT + ROOT.slice(2) + FOUNDER.slice(2).toLowerCase().padStart(64, '0');
 const artifact = JSON.parse(readFileSync(path('out/Place.sol/Place.json'), 'utf8'));
 const tree = JSON.parse(readFileSync(path('tools/tree/sepolia-groups.json'), 'utf8'));
-const dir = mkdtempSync(join(tmpdir(), 'pst-export-'));
+const scratch = path('test/scratch/');
+mkdirSync(scratch, { recursive: true });
+const dir = mkdtempSync(join(scratch, 'pst-export-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
 
 const run = (...args) => spawnSync(process.execPath, [TOOL, '--founder', FOUNDER, ...args], { encoding: 'utf8', cwd: dir });

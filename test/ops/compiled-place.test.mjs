@@ -2,8 +2,7 @@
 // block, receipt envelope and transaction positions are synthetic. No RPC server needed.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import test, { after, before } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -21,7 +20,9 @@ const options = { skip: missing ? 'forge unavailable' : false };
 const ROOT = SEPOLIA.root.slice(2);
 const ARGS = ROOT + ROOT + wordAddress(FOUNDER);
 const WRONG_ROOT = keccakText('another root').slice(2);
-const dir = mkdtempSync(join(tmpdir(), 'pst-compiled-'));
+const scratch = fileURLToPath(new URL('../scratch/', import.meta.url));
+mkdirSync(scratch, { recursive: true });
+const dir = mkdtempSync(join(scratch, 'pst-compiled-'));
 const cwd = fileURLToPath(new URL('../..', import.meta.url));
 let json;
 let artifact;
