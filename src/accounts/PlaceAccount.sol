@@ -92,7 +92,8 @@ contract PlaceAccount is IERC6551PlaceAccount, IERC6551PlaceExecutable {
         address claimant = c.claimantOf(tokenId_);
         address seatOwner = c.ownerOf(tokenId_);
         uint256 epoch = c.ownershipEpoch(tokenId_);
-        require(claimant != address(0) && seatOwner != address(0) && epoch != 0, "inactive claim");
+        // The claimant is zero for a place that was never claimed.
+        require(seatOwner != address(0) && epoch != 0, "inactive place");
         activationClaimant = claimant;
         activationOwner = seatOwner;
         activationEpoch = epoch;
@@ -178,7 +179,7 @@ contract PlaceAccount is IERC6551PlaceAccount, IERC6551PlaceExecutable {
         } catch {
             return (address(0), address(0), 0, false);
         }
-        available = seatOwner != address(0) && originalClaimant != address(0) && epoch != 0;
+        available = seatOwner != address(0) && epoch != 0;
     }
 
     function owner() external view returns (address) {

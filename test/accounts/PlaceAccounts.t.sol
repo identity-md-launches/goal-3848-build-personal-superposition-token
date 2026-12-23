@@ -19,6 +19,7 @@ interface IERC721ReceiverLocal {
 
 contract PlaceCollectionHarness is PlaceAccounts {
     mapping(uint256 => address) private _owner;
+    mapping(uint256 => uint256) private _epoch;
 
     event Transfer(address indexed from, address indexed to, uint256 indexed id);
 
@@ -27,11 +28,15 @@ contract PlaceCollectionHarness is PlaceAccounts {
         return _owner[id];
     }
 
+    function ownershipEpoch(uint256 id) public view override returns (uint256) {
+        return _epoch[id];
+    }
+
     function mintUnbound(uint256 id, address to) external {
         require(id != 0 && _owner[id] == address(0), "minted");
         _checkRecipient(id, to);
         _owner[id] = to;
-        ownershipEpoch[id] = 1;
+        _epoch[id] = 1;
         emit Transfer(address(0), to, id);
     }
 
@@ -40,7 +45,7 @@ contract PlaceCollectionHarness is PlaceAccounts {
         _checkRecipient(id, to);
         _owner[id] = to;
         claimantOf[id] = msg.sender;
-        ++ownershipEpoch[id];
+        ++_epoch[id];
         emit Transfer(msg.sender, to, id);
         _activateAccount(id);
         if (to.code.length != 0) {
@@ -56,7 +61,7 @@ contract PlaceCollectionHarness is PlaceAccounts {
         require(_owner[id] == from && msg.sender == from && claimantOf[id] != address(0), "unauthorized");
         _checkRecipient(id, to);
         _owner[id] = to;
-        ++ownershipEpoch[id];
+        ++_epoch[id];
         emit Transfer(from, to, id);
         if (to.code.length != 0) {
             require(
@@ -70,7 +75,7 @@ contract PlaceCollectionHarness is PlaceAccounts {
     function disable(uint256 id) external {
         require(msg.sender == _owner[id], "unauthorized");
         _owner[id] = address(0);
-        ++ownershipEpoch[id];
+        ++_epoch[id];
     }
 
     function activateAgain(uint256 id) external {

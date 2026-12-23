@@ -91,4 +91,30 @@ library PlaceVectors {
         }
         revert("vector index");
     }
+
+    bytes32 internal constant ORGANISATIONS = 0x4f62aca4d711daae3bd1b66d5b97501f87d0e4c1a11c047c9f7cfc9044adf215;
+
+    function organisations(uint256 index) internal pure returns (address account, bytes32[] memory proof) {
+        if (index == 0) {
+            account = address(bytes20(hex"dbf03b407c01e7cd3cbea99509d93f8dddc8c6fb"));
+            proof = new bytes32[](2);
+            proof[0] = 0x1c215ed7b27eace93484086cd3ce5d68a06a7f5eddc828c3f4c2768574628171;
+            proof[1] = 0x913c99ea930c78868f1535d34cd705ab85929b2eaaf70fcd09677ecd6e5d75e9;
+            return (account, proof);
+        }
+        if (index == 1) {
+            account = address(bytes20(hex"de709f2102306220921060314715629080e2fb77"));
+            proof = new bytes32[](2);
+            proof[0] = 0x1a984f78b5313eb7dc3985bc550deeae6f699f0d0ffb80ad45d4fe793350e52f;
+            proof[1] = 0x913c99ea930c78868f1535d34cd705ab85929b2eaaf70fcd09677ecd6e5d75e9;
+            return (account, proof);
+        }
+        if (index == 2) {
+            account = address(bytes20(hex"fb6916095ca1df60bb79ce92ce3ea74c37c5d359"));
+            proof = new bytes32[](1);
+            proof[0] = 0x5209a4657a119094c53ea2675e9c3c36485aa70951f5e981c800baffa0140a25;
+            return (account, proof);
+        }
+        revert("vector index");
+    }
 }

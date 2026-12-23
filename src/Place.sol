@@ -9,16 +9,25 @@ interface IPlaceReceiver {
     function onERC721Received(address operator, address from, uint256 id, bytes calldata data) external returns (bytes4);
 }
 
+/// @notice 3,000 places: 1..60 the founder's, 61..1530 the individuals' pool, 1531..3000 the organisations' pool.
+/// A proof admits its caller to one group's pool. It never reserves a particular place.
 contract Place is PlaceAccounts {
     string public constant name = "place";
     string public constant symbol = "P$T";
     address public constant treasury = 0x4e0fA57Bde726079356537E2F34d671E9F41ADbc;
     uint256 public constant totalSupply = 3000;
-    bytes32 public immutable merkleRoot;
-    uint256 public nextId = 1;
-    mapping(address => bool) public claimed;
+    uint256 private constant FOUNDER_LAST = 60;
+    uint256 private constant INDIVIDUAL_LAST = 1530;
+    bytes32 public immutable individualsRoot;
+    bytes32 public immutable organisationsRoot;
+    address public immutable founder;
+    uint256 public nextIndividualId = FOUNDER_LAST + 1;
+    uint256 public nextOrganisationId = INDIVIDUAL_LAST + 1;
+    mapping(address => bool) public claimedIndividual;
+    mapping(address => bool) public claimedOrganisation;
     mapping(uint256 => address) private owners;
     mapping(address => uint256) private balances;
+    mapping(uint256 => uint256) private moves;
     mapping(uint256 => address) private approvals;
     mapping(address => mapping(address => bool)) public isApprovedForAll;
     bool private claiming;
@@ -41,11 +50,16 @@ contract Place is PlaceAccounts {
     error InvalidProof();
     error UnsafeReceiver();
 
-    constructor(bytes32 root_) {
-        if (root_ == 0) revert InvalidRoot();
-        merkleRoot = root_;
-        balances[address(this)] = totalSupply;
-        emit ConsecutiveTransfer(1, totalSupply, address(0), address(this));
+    constructor(bytes32 individualsRoot_, bytes32 organisationsRoot_, address founder_) {
+        if (individualsRoot_ == 0 || organisationsRoot_ == 0) revert InvalidRoot();
+        if (founder_ == address(0) || founder_ == address(this)) revert InvalidAddress();
+        individualsRoot = individualsRoot_;
+        organisationsRoot = organisationsRoot_;
+        founder = founder_;
+        balances[founder_] = FOUNDER_LAST;
+        balances[address(this)] = totalSupply - FOUNDER_LAST;
+        emit ConsecutiveTransfer(1, FOUNDER_LAST, address(0), founder_);
+        emit ConsecutiveTransfer(FOUNDER_LAST + 1, totalSupply, address(0), address(this));
     }
 
     function supportsInterface(bytes4 id) external pure returns (bool) {
@@ -56,30 +70,63 @@ contract Place is PlaceAccounts {
         return (treasury, salePrice / 50);
     }
 
-    function isAllowed(address account, bytes32[] calldata proof) public view returns (bool) {
+    function isIndividual(address account, bytes32[] calldata proof) public view returns (bool) {
+        return _isMember(individualsRoot, account, proof);
+    }
+
+    function isOrganisation(address account, bytes32[] calldata proof) public view returns (bool) {
+        return _isMember(organisationsRoot, account, proof);
+    }
+
+    function _isMember(bytes32 root, address account, bytes32[] calldata proof) private pure returns (bool) {
         bytes32 h = keccak256(abi.encodePacked(account));
         for (uint256 i; i < proof.length; ++i) {
             bytes32 p = proof[i];
             h = h < p ? keccak256(abi.encodePacked(h, p)) : keccak256(abi.encodePacked(p, h));
         }
-        return h == merkleRoot;
+        return h == root;
     }
 
-    function claim(bytes32[] calldata proof) external returns (uint256 id) {
+    /// @notice Gives the caller the individuals' next place.
+    function claimIndividual(bytes32[] calldata proof) external returns (uint256 id) {
         if (claiming) revert ReentrantClaim();
-        if (claimed[msg.sender]) revert AlreadyClaimed();
-        id = nextId;
+        if (claimedIndividual[msg.sender]) revert AlreadyClaimed();
+        id = nextIndividualId;
+        if (id > INDIVIDUAL_LAST) revert SoldOut();
+        if (!isIndividual(msg.sender, proof)) revert InvalidProof();
+        claimedIndividual[msg.sender] = true;
+        nextIndividualId = id + 1;
+        _deliver(id);
+    }
+
+    /// @notice Gives the caller the organisations' next place.
+    function claimOrganisation(bytes32[] calldata proof) external returns (uint256 id) {
+        if (claiming) revert ReentrantClaim();
+        if (claimedOrganisation[msg.sender]) revert AlreadyClaimed();
+        id = nextOrganisationId;
         if (id > totalSupply) revert SoldOut();
-        if (!isAllowed(msg.sender, proof)) revert InvalidProof();
+        if (!isOrganisation(msg.sender, proof)) revert InvalidProof();
+        claimedOrganisation[msg.sender] = true;
+        nextOrganisationId = id + 1;
+        _deliver(id);
+    }
+
+    /// @dev Both claims share one guard, so a receiver cannot enter either from its callback.
+    function _deliver(uint256 id) private {
         claiming = true;
-        claimed[msg.sender] = true;
         claimantOf[id] = msg.sender;
-        nextId = id + 1;
         _move(address(this), msg.sender, id);
         _activateAccount(id);
         emit Claimed(msg.sender, id);
         _receive(msg.sender, address(this), id, "");
         claiming = false;
+    }
+
+    /// @notice Creates the account of a founder place. A claim creates the account of every other place.
+    function activateAccount(uint256 id) external returns (address account) {
+        // The collection owns every unclaimed place and never calls itself.
+        if (msg.sender != ownerOf(id)) revert Unauthorized();
+        return _activateAccount(id);
     }
 
     function balanceOf(address account) external view returns (uint256) {
@@ -89,9 +136,19 @@ contract Place is PlaceAccounts {
 
     function ownerOf(uint256 id) public view override returns (address) {
         if (id == 0 || id > totalSupply) revert InvalidId();
-        // Only a successful claim materializes an owner slot. Tokens cannot burn.
+        // A claim or transfer materializes an owner slot. Tokens cannot burn.
         address owner = owners[id];
-        return owner == address(0) ? address(this) : owner;
+        if (owner != address(0)) return owner;
+        return _isFounderPlace(id) ? founder : address(this);
+    }
+
+    /// @notice Zero while a pool holds the place, one for its first holder, then one more for each transfer.
+    function ownershipEpoch(uint256 id) public view override returns (uint256) {
+        return _isFounderPlace(id) ? moves[id] + 1 : moves[id];
+    }
+
+    function _isFounderPlace(uint256 id) private pure returns (bool) {
+        return id != 0 && id <= FOUNDER_LAST;
     }
 
     function getApproved(uint256 id) external view returns (address) {
@@ -135,12 +192,14 @@ contract Place is PlaceAccounts {
 
     function _move(address from, address to, uint256 id) private {
         if (to == address(0) || to == address(this)) revert InvalidAddress();
-        _checkRecipient(id, to);
+        address account = _checkRecipient(id, to);
+        // A moved founder place may not have an account yet. Its address must still be visible to cycle checks.
+        if (_isFounderPlace(id)) _registerAccount(id, account);
         delete approvals[id];
         --balances[from];
         ++balances[to];
         owners[id] = to;
-        ++ownershipEpoch[id];
+        ++moves[id];
         emit Transfer(from, to, id);
     }
 
@@ -156,14 +215,13 @@ contract Place is PlaceAccounts {
         return string.concat("data:application/json;base64,", Encoding.base64(_json(id)));
     }
 
+    /// @notice SHA-256 of the JSON bytes that tokenURI encodes. It changes when the place changes hands.
     function receiptOf(uint256 id) external view returns (bytes32) {
         return sha256(_json(id));
     }
 
     function _json(uint256 id) private view returns (bytes memory) {
-        ownerOf(id);
-        address original = claimantOf[id];
-        string memory key = original == address(0) ? "null" : string.concat('"', Encoding.hexAddress(original), '"');
+        address owner = ownerOf(id);
         string memory number = Encoding.decimal(id);
         return abi.encodePacked(
             '{"id":',
@@ -174,9 +232,15 @@ contract Place is PlaceAccounts {
             Encoding.hexAddress(address(this)),
             '","name":"place #',
             number,
-            '","tile":null,"address":null,"words":null,"$PLACE":1,"bound_key":',
-            key,
+            '","tile_id":null,"holder_address":',
+            _addressOrNull(owner == address(this) ? address(0) : owner),
+            ',"words":null,"place_value":1,"bound_key":',
+            _addressOrNull(claimantOf[id]),
             "}"
         );
+    }
+
+    function _addressOrNull(address account) private pure returns (string memory) {
+        return account == address(0) ? "null" : string.concat('"', Encoding.hexAddress(account), '"');
     }
 }

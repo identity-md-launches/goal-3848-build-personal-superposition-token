@@ -25,49 +25,69 @@ contract RehearsalFactory {
 contract SepoliaRehearsal {
     uint256 public constant CHAIN_ID = 11155111;
     address public constant TREASURY = 0x4e0fA57Bde726079356537E2F34d671E9F41ADbc;
+    /// The founder on Sepolia is the treasury, and both groups use the one-member test tree.
     bytes32 public constant ROOT = 0x2d28386345be0603e2ca44176202d283b31533202b8070b80db670540dea8bb8;
     /// Simulation salt. It is not a launch setting.
     bytes32 public constant REHEARSAL_SALT = keccak256("pst.sepolia.rehearsal");
 
     error WrongChain(uint256 actual);
     error WrongRoot(bytes32 actual);
+    error WrongFounder(address actual);
 
     struct Estimate {
-        uint256 initCodeBytes; // creation code plus the 32-byte constructor argument
+        uint256 initCodeBytes; // creation code plus the three 32-byte constructor arguments
         uint256 runtimeBytes;
         uint256 createGas; // measured around the creation (direct) or the factory call
         uint256 intrinsicGas; // 21000 plus transaction calldata
         uint256 transactionGas; // createGas + intrinsicGas, an estimate
     }
 
-    function guard(bytes32 root_) public view {
+    function guard(bytes32 individualsRoot_, bytes32 organisationsRoot_, address founder_) public view {
         if (block.chainid != CHAIN_ID) revert WrongChain(block.chainid);
-        // The root must be the pinned one and the one-member tree of the treasury (empty proof).
+        _guardRoot(individualsRoot_);
+        _guardRoot(organisationsRoot_);
+        if (founder_ != TREASURY) revert WrongFounder(founder_);
+    }
+
+    /// The root must be the pinned one and the one-member tree of the treasury (empty proof).
+    function _guardRoot(bytes32 root_) private pure {
         if (root_ != ROOT || root_ != keccak256(abi.encodePacked(TREASURY))) revert WrongRoot(root_);
     }
 
-    function initCode(bytes32 root_) public pure returns (bytes memory) {
-        return abi.encodePacked(type(Place).creationCode, abi.encode(root_));
+    function initCode(bytes32 individualsRoot_, bytes32 organisationsRoot_, address founder_)
+        public
+        pure
+        returns (bytes memory)
+    {
+        return abi.encodePacked(type(Place).creationCode, abi.encode(individualsRoot_, organisationsRoot_, founder_));
     }
 
-    function deployDirect(bytes32 root_) public returns (Place) {
-        guard(root_);
-        return new Place(root_);
+    function deployDirect(bytes32 individualsRoot_, bytes32 organisationsRoot_, address founder_)
+        public
+        returns (Place)
+    {
+        guard(individualsRoot_, organisationsRoot_, founder_);
+        return new Place(individualsRoot_, organisationsRoot_, founder_);
     }
 
-    function deployViaFactory(RehearsalFactory factory, bytes32 root_) public returns (Place) {
-        guard(root_);
-        return Place(factory.deploy(REHEARSAL_SALT, initCode(root_)));
+    function deployViaFactory(
+        RehearsalFactory factory,
+        bytes32 individualsRoot_,
+        bytes32 organisationsRoot_,
+        address founder_
+    ) public returns (Place) {
+        guard(individualsRoot_, organisationsRoot_, founder_);
+        return Place(factory.deploy(REHEARSAL_SALT, initCode(individualsRoot_, organisationsRoot_, founder_)));
     }
 
     /// @notice `forge script` entry point: simulate both routes and return estimates, never addresses.
     /// @dev Run with `--no-isolate`; isolation counts intrinsic gas inside `createGas` and so twice in the total.
     function run() external returns (Estimate memory direct, Estimate memory viaFactory) {
-        guard(ROOT);
-        bytes memory code = initCode(ROOT);
+        guard(ROOT, ROOT, TREASURY);
+        bytes memory code = initCode(ROOT, ROOT, TREASURY);
 
         uint256 before = gasleft();
-        Place a = new Place(ROOT);
+        Place a = new Place(ROOT, ROOT, TREASURY);
         direct = _estimate(code.length, address(a).code.length, before - gasleft(), code);
 
         RehearsalFactory factory = new RehearsalFactory();
