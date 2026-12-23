@@ -5,14 +5,14 @@ import { existsSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSy
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createAddress, encodeCall, topicAddress, topicUint, wordAddress, wordUint } from '../../ops/lib/evm.mjs';
+import { encodeCall, topicAddress, topicUint, wordAddress, wordUint } from '../../ops/lib/evm.mjs';
 import { keccakHex, keccakText } from '../../ops/lib/keccak.mjs';
 import { READ_METHODS } from '../../ops/lib/rpc.mjs';
 import { writeRelease } from '../../ops/lib/package.mjs';
 import { SEPOLIA, nameImmutables } from '../../ops/lib/verify.mjs';
 import { main } from '../../ops/verify-deployment.mjs';
 import {
-  DEPLOYER, FACTORY, STRANGER, TREASURY, abiText, artifact, chain, goodCode, hash, metadata, serveMetadata, sha256, tree, workspace,
+  DEPLOYER, FACTORY, FOUNDER, STRANGER, TREASURY, abiText, artifact, chain, goodCode, hash, metadata, serveMetadata, sha256, tree, workspace,
 } from './fixture.mjs';
 
 const readJson = (...path) => JSON.parse(readFileSync(join(...path), 'utf8'));
@@ -45,11 +45,12 @@ for (const mode of ['direct', 'create2', 'create']) {
     const r = await run(c);
     assert.equal(r.code, 0, r.text);
     const deployment = {
-      chainId: 11155111, contract: c.contract, transactionHash: c.tx.hash, blockNumber: 100, root: SEPOLIA.root,
+      chainId: 11155111, contract: c.contract, transactionHash: c.tx.hash, blockNumber: 100,
+      individualsRoot: SEPOLIA.root, organisationsRoot: SEPOLIA.root, founder: FOUNDER,
       codeHash: keccakHex(goodCode),
     };
     assert.deepEqual(readJson(r.out, 'site/deployment.json'), deployment);
-    assert.deepEqual(readJson(r.out, 'site/proofs.json'), { root: SEPOLIA.root, proofs: { [TREASURY.toLowerCase()]: [] } });
+    assert.deepEqual(readJson(r.out, 'site/proofs.json'), tree());
     assert.deepEqual(readJson(r.out, 'evidence/receipt.json'), c.receipt);
     assert.deepEqual(readFileSync(join(r.out, 'site/receipt.json')), readFileSync(join(r.out, 'evidence/receipt.json')));
     const evidence = readJson(r.out, 'evidence/evidence.json');
@@ -57,9 +58,9 @@ for (const mode of ['direct', 'create2', 'create']) {
     assert.equal(evidence.blockHash, c.block.hash);
     assert.ok(evidence.checks.length > 70 && evidence.checks.every((x) => x.ok));
     assert.equal(evidence.creation.mode, mode === 'direct' ? 'direct' : 'factory');
-    assert.equal(evidence.creation.initCodeVerified, mode !== 'create');
-    assert.deepEqual(evidence.immutables.map((i) => i.value), [SEPOLIA.root]);
-    assert.deepEqual(evidence.contentReceipts.map((x) => [x.id, x.sha256]), [1, 2, 1500, 2999, 3000].map((id) => [id, sha256(metadata(c.contract, id))]));
+    assert.equal(evidence.creation.initCodeVerified, true);
+    assert.deepEqual(evidence.immutables.map((i) => i.value), [SEPOLIA.root, SEPOLIA.root, topicAddress(FOUNDER), topicUint(SEPOLIA.chainId)]);
+    assert.deepEqual(evidence.contentReceipts.map((x) => [x.id, x.sha256]), [1, 60, 61, 1530, 1531, 3000].map((id) => [id, sha256(metadata(c.contract, id))]));
     assert.equal(evidence.explorer.transaction, `https://sepolia.etherscan.io/tx/${c.tx.hash}`);
     assert.deepEqual(Object.keys(evidence.siteSha256), ['assets/app.js', 'deployment.json', 'index.html', 'proofs.json', 'receipt.json']);
     const index = readFileSync(join(r.out, 'site/index.html'));
@@ -105,9 +106,9 @@ const REFUSALS = [
   ['a nonce that does not make the address', 'direct', (c) => { c.tx.nonce = '0x9'; }, /FAIL creation\.derived-address/],
   ['creation code from another build', 'direct', (c) => { c.tx.input = `0xff${c.tx.input.slice(4)}`; }, /FAIL creation\.initcode/],
   ['missing constructor arguments', 'direct', (c) => { c.tx.input = c.tx.input.slice(0, -64); }, /FAIL creation\.constructor-args/],
-  ['another constructor root', 'direct', (c) => { c.tx.input = c.tx.input.slice(0, -64) + hash('root').slice(2); }, /FAIL creation\.constructor-args/],
-  ['one trailing byte after the root', 'direct', (c) => { c.tx.input += '00'; }, /FAIL creation\.constructor-args/],
-  ['a trailing word after the root', 'direct', (c) => { c.tx.input += wordAddress(TREASURY); }, /FAIL creation\.constructor-args/],
+  ['another constructor founder', 'direct', (c) => { c.tx.input = c.tx.input.slice(0, -64) + hash('root').slice(2); }, /FAIL creation\.constructor-args/],
+  ['one trailing byte after the founder', 'direct', (c) => { c.tx.input += '00'; }, /FAIL creation\.constructor-args/],
+  ['a trailing word after the founder', 'direct', (c) => { c.tx.input += wordAddress(TREASURY); }, /FAIL creation\.constructor-args/],
   ['a collection that already existed', 'direct', (c) => { c.parentCode[c.contract] = goodCode; }, /FAIL creation\.no-code-before/],
   ['a factory transaction without factory inputs', 'create2', (c) => { c.creation = undefined; }, /FAIL creation\.mode/],
   ['factory inputs for a direct creation', 'direct', (c) => {
@@ -120,16 +121,22 @@ const REFUSALS = [
   ['other CREATE2 constructor arguments', 'create2', (c) => { c.creation.constructorArgs = hash('root'); }, /FAIL creation\.constructor-args[^]*FAIL creation\.derived-address/],
   ['a trailing word in the CREATE2 arguments, even when the address follows from it', 'create2 trailing', () => {}, /^FAIL creation\.constructor-args[^\n]*\nNo release/],
   ['a factory without code', 'create2', (c) => { delete c.code[FACTORY]; }, /FAIL creation\.factory-is-contract/],
+  ['missing CREATE frame', 'create', (c) => { c.trace = {}; }, /FAIL creation\.trace/],
+  ['trailing CREATE data', 'create trailing', () => {}, /FAIL creation\.constructor-args/],
   ['another factory nonce', 'create', (c) => { c.creation.nonce = 6; }, /FAIL creation\.derived-address/],
   ['a factory nonce spent in an earlier block', 'create', (c) => { c.nonces[c.block.parentHash] = '0x6'; }, /FAIL creation\.nonce-used-in-block/],
 
   ['the deployment event from another emitter', 'direct', log((l) => { l.address = STRANGER; }), /FAIL event\.consecutive-transfer-count/],
   ['the event emitted by the factory', 'create2', log((l) => { l.address = FACTORY; }), /FAIL event\.consecutive-transfer-count/],
-  ['a second batch event', 'direct', (c) => { c.receipt.logs.push(c.receipt.logs[0]); }, /FAIL event\.consecutive-transfer-count/],
-  ['a batch that starts at 0', 'direct', log((l) => { l.topics[1] = topicUint(0); }), /FAIL event\.consecutive-transfer:/],
-  ['a batch that ends at 2999', 'direct', log((l) => { l.data = topicUint(2999); }), /FAIL event\.consecutive-transfer:/],
-  ['a batch from a non-zero address', 'direct', log((l) => { l.topics[2] = topicAddress(STRANGER); }), /FAIL event\.consecutive-transfer:/],
-  ['a batch sent to another account', 'direct', log((l) => { l.topics[3] = topicAddress(STRANGER); }), /FAIL event\.consecutive-transfer:/],
+  ['a third batch event', 'direct', (c) => { c.receipt.logs.push(c.receipt.logs[0]); }, /FAIL event\.consecutive-transfer-count/],
+  ['a batch that starts at 0', 'direct', log((l) => { l.topics[1] = topicUint(0); }), /FAIL event\.consecutive-transfer-1:/],
+  ['a founder batch that ends at 2999', 'direct', log((l) => { l.data = topicUint(2999); }), /FAIL event\.consecutive-transfer-1:/],
+  ['a batch from a non-zero address', 'direct', log((l) => { l.topics[2] = topicAddress(STRANGER); }), /FAIL event\.consecutive-transfer-1:/],
+  ['a batch sent to another account', 'direct', log((l) => { l.topics[3] = topicAddress(STRANGER); }), /FAIL event\.consecutive-transfer-1:/],
+  ['the second batch starts at 60', 'direct', (c) => { c.receipt.logs[1].topics[1] = topicUint(60); }, /FAIL event\.consecutive-transfer-61/],
+  ['a claim event', 'direct', (c) => {
+    c.receipt.logs.push({ ...c.receipt.logs[0], topics: [keccakText('Claimed(address,uint256)')] });
+  }, /FAIL event\.no-claim/],
   ['a transfer out in the deployment', 'direct', (c) => {
     c.receipt.logs.push({ ...c.receipt.logs[0], topics: [keccakText('Transfer(address,address,uint256)')] });
   }, /FAIL event\.no-other-transfer/],
@@ -150,8 +157,13 @@ const REFUSALS = [
   ['another symbol', 'direct', returns('symbol()', abiText('PST')), /FAIL state\.symbol/],
   ['a badly padded string', 'direct', returns('name()', `${abiText('place').slice(0, -2)}01`), /FAIL state\.name: .*padding/],
   ['another treasury', 'direct', returns('treasury()', topicAddress(STRANGER)), /FAIL state\.treasury/],
-  ['a next id after a claim', 'direct', returns('nextId()', topicUint(2)), /FAIL state\.next-id/],
-  ['a member who already claimed', 'direct', returns('claimed(address)', topicUint(1), wordAddress(TREASURY)), /FAIL state\.unclaimed-0x4e0f/],
+  ['a next id after a claim', 'direct', returns('nextIndividualId()', topicUint(62)), /FAIL state\.individuals-next-id/],
+  ['a member who already claimed', 'direct', returns('claimedIndividual(address)', topicUint(1), wordAddress(TREASURY)), /FAIL state\.unclaimed-individuals-0x4e0f/],
+  ['an incorrect founder', 'direct', returns('founder()', topicAddress(TREASURY)), /FAIL state\.founder/],
+  ['an incorrect founder balance', 'direct', returns('balanceOf(address)', topicUint(61), wordAddress(FOUNDER)), /FAIL state\.founder-balance/],
+  ['a later organisation counter', 'direct', returns('nextOrganisationId()', topicUint(1532)), /FAIL state\.organisations-next-id/],
+  ['a claimed organisation', 'direct', returns('claimedOrganisation(address)', topicUint(1), wordAddress(TREASURY)), /FAIL state\.unclaimed-organisations/],
+  ['a claimant in inventory', 'direct', returns('claimantOf(uint256)', topicAddress(TREASURY), wordUint(2000)), /FAIL state\.claimant-of-2000/],
   ['a missing ERC-2981 interface', 'direct', returns('supportsInterface(bytes4)', topicUint(0), '2a55205a'.padEnd(64, '0')), /FAIL state\.interface-0x2a55205a/],
   ['an answer of yes to every interface', 'direct', returns('supportsInterface(bytes4)', topicUint(1), 'f'.repeat(8).padEnd(64, '0')), /FAIL state\.interface-0xffffffff/],
 
@@ -163,12 +175,12 @@ const REFUSALS = [
     returns('receiptOf(uint256)', receipt, wordUint(1))(c);
   }, /FAIL state\.content-receipt-1:/],
   ...[
-    { id: 2 }, { chainId: 1 }, { collection: STRANGER }, { name: 'place #2' }, { $PLACE: 2 }, { bound_key: TREASURY }, { extra: 1 }, { words: undefined },
+    { id: 2 }, { chainId: 1 }, { collection: STRANGER }, { name: 'place #2' }, { place_value: 2 }, { tile_id: 1 }, { holder_address: null }, { bound_key: TREASURY }, { extra: 1 }, { words: undefined },
   ].map((change) => [
     `metadata with ${Object.keys(change)[0]} ${Object.values(change)[0]}, though its receipt matches`, 'direct',
     (c) => serveMetadata(c.calls, 1, metadata(c.contract, 1, change)), /^FAIL state\.metadata-1:[^\n]*\nNo release/,
   ]),
-  ['metadata that is not JSON', 'direct', (c) => serveMetadata(c.calls, 1500, 'place'), /FAIL state\.metadata-1500: .*got error/],
+  ['metadata that is not JSON', 'direct', (c) => serveMetadata(c.calls, 1530, 'place'), /FAIL state\.metadata-1530: .*got error/],
   ['a token URI that is not base64 JSON', 'direct', returns('tokenURI(uint256)', abiText('https://example.org/1'), wordUint(1)), /FAIL state\.metadata-1: .*not base64 JSON/],
   ['base64 a lenient decoder would accept', 'direct', returns('tokenURI(uint256)', abiText('data:application/json;base64,e3 0='), wordUint(1)), /FAIL state\.metadata-1: .*not canonical/],
 
@@ -176,14 +188,17 @@ const REFUSALS = [
   ['a missing function', 'direct', returns('totalSupply()', '0x'), /FAIL state\.total-supply: .*got error/],
   ['an incomplete inventory', 'direct', (c) => returns('balanceOf(address)', topicUint(2999), wordAddress(c.contract))(c), /FAIL state\.inventory/],
   ['token 1 held elsewhere', 'direct', returns(OWNER, topicAddress(STRANGER), wordUint(1)), /FAIL state\.owner-of-1:/],
+  ...[27, 800, 2500].map((id) => [
+    `interior token ${id} held elsewhere`, 'direct', returns(OWNER, topicAddress(STRANGER), wordUint(id)), new RegExp(`FAIL state[.]owner-of-${id}:`),
+  ]),
   ['token 3000 held elsewhere', 'direct', returns(OWNER, topicAddress(STRANGER), wordUint(3000)), /FAIL state\.owner-of-3000:/],
   ['a token 0', 'direct', returns(OWNER, (c) => topicAddress(c.contract), wordUint(0)), /FAIL state\.owner-of-0-reverts/],
   ['a token 3001', 'direct', returns(OWNER, (c) => topicAddress(c.contract), wordUint(3001)), /FAIL state\.owner-of-3001-reverts/],
   ['an RPC failure where a revert was expected', 'direct', (c) => {
     c.failing.add(encodeCall(OWNER, wordUint(0)));
   }, /FAIL state\.owner-of-0-reverts: .*missing trie node/],
-  ['another on-chain root', 'direct', returns('merkleRoot()', hash('root')), /FAIL state\.merkle-root/],
-  ['a refused member proof', 'direct', (c) => { c.isAllowed = () => topicUint(0); }, /FAIL state\.allowed-0x4e0f/],
+  ['another on-chain root', 'direct', returns('individualsRoot()', hash('root')), /FAIL state\.individuals-root/],
+  ['a refused member proof', 'direct', (c) => { c.isAllowed = () => topicUint(0); }, /FAIL state\.allowed-organisations-0x4e0f/],
   ['a contract that accepts any proof', 'direct', (c) => { c.isAllowed = () => topicUint(1); }, /FAIL state\.bogus-proof-refused[^]*FAIL state\.outsider-refused/],
   ['a royalty to another receiver', 'direct', royalty(STRANGER, twoPercent), /FAIL state\.royalty-1-at-0/],
   ['a 2.5% royalty', 'direct', royalty(TREASURY, (p) => (p * 25n) / 1000n), /FAIL state\.royalty-3000-at-10000/],
@@ -217,15 +232,16 @@ test('every state read is pinned to the hash of the receipt block or its parent'
   rmSync(r.dir, { recursive: true });
 });
 
-test('immutables are named by known values; unknown, repeated or rootless sets fail', () => {
-  const { contract } = chain();
-  const name = (...values) => nameImmutables(values.map((value) => ({ offsets: [0], value })), { profile: SEPOLIA, contract });
-  const chainId = topicUint(SEPOLIA.chainId);
-  const factory = topicAddress(createAddress(contract, 1));
-  assert.deepEqual(name(SEPOLIA.root).named, [{ name: 'merkleRoot', offsets: [0], value: SEPOLIA.root }]);
-  assert.deepEqual(name(factory, SEPOLIA.root, chainId).named.map((i) => i.name), ['accountFactory', 'merkleRoot', 'accountDeploymentChainId']);
-  assert.equal(name(factory, SEPOLIA.root, chainId).ok, true);
-  for (const bad of [[], [chainId], [SEPOLIA.root, SEPOLIA.root], [SEPOLIA.root, topicUint(1)]]) assert.equal(name(...bad).ok, false);
+test('the two identical roots must occupy separate immutable slots', () => {
+  const name = (...values) => nameImmutables(values.map((value) => ({ offsets: [0], value })),
+    { profile: SEPOLIA, tree: tree(), founder: FOUNDER });
+  const values = [SEPOLIA.root, SEPOLIA.root, topicAddress(FOUNDER), topicUint(SEPOLIA.chainId)];
+  assert.equal(name(...values).ok, true);
+  assert.deepEqual(name(...values).named.map((i) => i.name),
+    ['individualsRoot', 'organisationsRoot', 'founder', 'accountDeploymentChainId']);
+  for (const bad of [[], values.slice(1), [...values, SEPOLIA.root], [hash('x'), ...values.slice(1)]]) {
+    assert.equal(name(...bad).ok, false);
+  }
 });
 
 test('the packager refuses failed evidence and a foreign receipt', () => {
@@ -249,7 +265,10 @@ test('--deployer and --creator are enforced when given', async () => {
 });
 
 test('a valid tree for any other allowlist is not the Sepolia tree', async () => {
-  await refuses(chain(), /FAIL tree\.root/, { treeJson: { root: keccakHex(STRANGER), proofs: { [STRANGER]: [] } } });
+  for (const key of ['individuals', 'organisations']) {
+    const other = { root: keccakHex(STRANGER), proofs: { [STRANGER]: [] } };
+    await refuses(chain(), new RegExp(`FAIL tree[.]${key}[.]root`), { treeJson: { ...tree(), [key]: other } });
+  }
 });
 
 const editArtifact = (edit) => {
@@ -260,6 +279,9 @@ const editArtifact = (edit) => {
 const swap = (flag, value) => (a) => a.map((x, i) => (a[i - 1] === flag ? value : x));
 const drop = (flag) => (a) => a.filter((x, i) => x !== flag && a[i - 1] !== flag);
 const BAD_INPUT = [
+  [/--founder is required/, {}, drop('--founder')],
+  [/--founder must be/, {}, swap('--founder', '0x' + '00'.repeat(20))],
+  [/--founder cannot be/, {}, swap('--founder', chain().contract)],
   [/--tx is required/, {}, drop('--tx')],
   [/--artifact is required/, {}, drop('--artifact')],
   [/--tree is required/, {}, drop('--tree')],
@@ -276,19 +298,22 @@ const BAD_INPUT = [
   [/tree: not readable JSON/, { treeJson: '{' }],
   [/bytecode.object is missing or empty/, editArtifact((a) => { a.bytecode.object = '0x'; })],
   [/not linked 0x hex/, editArtifact((a) => { a.bytecode.object = `0x60__$${'a'.repeat(34)}$__`; })],
-  [/outside the runtime code/, editArtifact((a) => { a.deployedBytecode.immutableReferences[31][0].start = 90; })],
+  [/outside the runtime code/, editArtifact((a) => { a.deployedBytecode.immutableReferences[31][0].start = 190; })],
   [/not a zero placeholder/, editArtifact((a) => { a.deployedBytecode.immutableReferences[31][0].start = 0; })],
+  [/overlapping immutable slots/, editArtifact((a) => { a.deployedBytecode.immutableReferences[32][0].start = 36; })],
   [/no immutables/, editArtifact((a) => { a.deployedBytecode.immutableReferences = {}; })],
-  [/constructor is not Place\(bytes32\)/, editArtifact((a) => { a.abi[0].inputs.push({ type: 'address' }); })],
-  [/constructor is not Place\(bytes32\)/, editArtifact((a) => { a.abi = []; })],
+  [/constructor is not Place\(bytes32,bytes32,address\)/, editArtifact((a) => { a.abi[0].inputs.push({ type: 'address' }); })],
+  [/constructor is not Place\(bytes32,bytes32,address\)/, editArtifact((a) => { a.abi = []; })],
+  [/constructor is not Place\(bytes32,bytes32,address\)/, editArtifact((a) => { a.abi[0].inputs.length = 1; })],
   [/compilationTarget is not src\/Place\.sol:Place/, editArtifact((a) => {
     a.metadata.settings.compilationTarget = { 'test/Place.sol': 'Place' };
   })],
   [/compilationTarget is not src\/Place\.sol:Place/, editArtifact((a) => { delete a.metadata; })],
-  [/does not lead to the root/, { treeJson: { ...tree(), proofs: { [TREASURY]: [hash('x')] } } }],
-  [/appears twice/, { treeJson: { ...tree(), proofs: { [TREASURY]: [], [TREASURY.toLowerCase()]: [] } } }],
-  [/no proofs/, { treeJson: { ...tree(), proofs: {} } }],
-  [/proofs must be an object/, { treeJson: { root: SEPOLIA.root } }],
+  [/expected individuals and organisations/, { treeJson: tree().individuals }],
+  [/does not lead to the root/, { treeJson: { ...tree(), individuals: { root: SEPOLIA.root, proofs: { [TREASURY]: [hash('x')] } } } }],
+  [/appears twice/, { treeJson: { ...tree(), individuals: { root: SEPOLIA.root, proofs: { [TREASURY]: [], [TREASURY.toLowerCase()]: [] } } } }],
+  [/no proofs/, { treeJson: { ...tree(), individuals: { root: SEPOLIA.root, proofs: {} } } }],
+  [/proofs must be an object/, { treeJson: { ...tree(), organisations: { root: SEPOLIA.root } } }],
   [/chainId 1 is not 11155111/, { treeJson: { ...tree(), chainId: 1 } }],
   [/index\.html is missing/, {}, (a, w) => (rmSync(join(w.site, 'index.html')), a)],
   [/not a regular file/, {}, (a, w) => (symlinkSync('index.html', join(w.site, 'link')), a)],

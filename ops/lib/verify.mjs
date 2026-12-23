@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import {
   ZERO_ADDRESS, abiString, asAddress, asBool, asUint, create2Address, createAddress, dataUriBytes, encodeCall,
-  encodeIsAllowed, isAddress, isBytes, isBytes32, lower, quantity, topicAddress, topicUint, wordAddress, wordUint, words,
+  encodeConstructor, encodeMembership, selector, isAddress, isBytes, isBytes32, lower, quantity, topicAddress, topicUint, wordAddress, wordUint, words,
 } from './evm.mjs';
 import { keccakHex, keccakText } from './keccak.mjs';
 
@@ -26,7 +26,10 @@ const OUTSIDER = '0x00000000000000000000000000000000000a11ce';
 const BOGUS_PROOF = [`0x${'11'.repeat(32)}`];
 const SALE_PRICES = [0n, 49n, 50n, 10_000n, 12_345n, 10n ** 18n, 2n ** 256n - 1n];
 const INTERFACES = { '01ffc9a7': true, '80ac58cd': true, '5b5e139f': true, '2a55205a': true, ffffffff: false };
-const METADATA_KEYS = 'id,chainId,collection,name,tile,address,words,$PLACE,bound_key';
+const GROUPS = [
+  { key: 'individuals', suffix: 'Individual', first: 61 },
+  { key: 'organisations', suffix: 'Organisation', first: 1531 },
+];
 
 export class VerificationError extends Error {
   constructor(checks) {
@@ -100,20 +103,21 @@ export function matchRuntime(artifact, code) {
   return { ok, reason: ok ? 'match' : 'code differs outside immutables', immutables };
 }
 
-/**
- * Name each immutable by its value. Place has one, the root. The other two values are those the repository's
- * PlaceAccounts mixin would add: its chain id and the factory it creates first (nonce 1). An unknown or repeated value fails.
- */
-export function nameImmutables(immutables, { profile, contract }) {
-  const known = new Map([
-    [profile.root, 'merkleRoot'],
-    [topicUint(profile.chainId), 'accountDeploymentChainId'],
-    [topicAddress(createAddress(contract, 1)), 'accountFactory'],
-  ]);
-  const named = immutables.map((i) => ({ name: known.get(i.value) ?? null, ...i }));
-  const names = named.map((i) => i.name);
-  const ok = names.includes('merkleRoot') && !names.includes(null) && new Set(names).size === names.length;
-  return { ok, named };
+// Match a multiset. The two separate Sepolia root slots contain the same value.
+// The getters below independently establish which root each claim path uses.
+export function nameImmutables(immutables, { profile, tree, founder }) {
+  const remaining = [
+    ['individualsRoot', tree.individuals.root],
+    ['organisationsRoot', tree.organisations.root],
+    ['founder', topicAddress(founder)],
+    ['accountDeploymentChainId', topicUint(profile.chainId)],
+  ];
+  const named = immutables.map((item) => {
+    const index = remaining.findIndex(([, value]) => value === item.value);
+    const name = index < 0 ? null : remaining.splice(index, 1)[0][0];
+    return { ...item, name };
+  });
+  return { ok: remaining.length === 0 && named.every((item) => item.name), named };
 }
 
 const sha256 = (bytes) => `0x${createHash('sha256').update(bytes).digest('hex')}`;
@@ -156,7 +160,8 @@ async function checkTransaction(rpc, checks, { profile, transactionHash, confirm
 }
 
 async function checkCreation(rpc, checks, request, { tx, receipt, block }) {
-  const { profile, contract, artifact, factory, creator, creation, deployer } = request;
+  const { contract, artifact, factory, creator, creation, deployer } = request;
+  const expectedArgs = encodeConstructor(request.tree, request.founder);
   if (deployer) checks.equal('creation.deployer', tx.from, deployer);
   const parent = { blockHash: block.parentHash, requireCanonical: true };
   const here = { blockHash: block.hash, requireCanonical: true };
@@ -176,7 +181,7 @@ async function checkCreation(rpc, checks, request, { tx, receipt, block }) {
     checks.add('creation.initcode', matches, 'build creation code, then constructor arguments', matches ? 'match' : 'differs');
     const constructorArgs = matches ? `0x${input.slice(artifact.creation.length)}` : null;
     // Exact: Solidity ignores bytes after the last argument, so a trailing tail would deploy and work.
-    const exact = matches && checks.equal('creation.constructor-args', constructorArgs, profile.root);
+    const exact = matches && checks.equal('creation.constructor-args', constructorArgs, expectedArgs);
     return {
       mode: 'direct', deployer: lower(tx.from), creator: lower(tx.from), nonce, constructorArgs,
       initCodeHash: keccakHex(input), initCodeVerified: exact,
@@ -201,12 +206,12 @@ async function checkCreation(rpc, checks, request, { tx, receipt, block }) {
   const base = { mode: 'factory', deployer: lower(tx.from), factory: lower(factory), ...creation };
   if (creation.method === 'create2') {
     const initCode = artifact.creation + creation.constructorArgs.slice(2);
-    const exact = checks.equal('creation.constructor-args', creation.constructorArgs, profile.root);
+    const exact = checks.equal('creation.constructor-args', creation.constructorArgs, expectedArgs);
     const derived = checks.equal('creation.derived-address', create2Address(creation.creator, creation.salt, initCode), contract);
     return { ...base, initCodeHash: keccakHex(initCode), initCodeVerified: exact && derived };
   }
   checks.equal('creation.derived-address', createAddress(creation.creator, creation.nonce), contract);
-  // The nonce says nothing about the init code, so that stays unverified. It must have been spent in this very block.
+  // A CREATE address commits only to creator and nonce. Also inspect the actual CREATE frame.
   const label = 'creation.nonce-used-in-block';
   await checks.attempt(label, 'issuer nonce spent in this block', async () => {
     const before = quantity(await rpc('eth_getTransactionCount', [creation.creator, parent]));
@@ -214,10 +219,23 @@ async function checkCreation(rpc, checks, request, { tx, receipt, block }) {
     const spent = before !== null && after !== null && before <= creation.nonce && creation.nonce < after;
     checks.add(label, spent, `${before} <= nonce < ${after}`, creation.nonce);
   });
-  return { ...base, initCodeVerified: false };
+  const trace = await rpc('debug_traceTransaction', [request.transactionHash, { tracer: 'callTracer' }]);
+  const frames = [trace];
+  const matches = [];
+  while (frames.length) {
+    const frame = frames.pop();
+    if (frame?.type === 'CREATE' && !frame.error && lower(frame.from) === creation.creator &&
+        lower(frame.to) === contract) matches.push(frame);
+    for (const child of frame?.calls ?? []) frames.push(child);
+  }
+  checks.require('creation.trace', matches.length === 1, 'one successful CREATE of Place', matches.length);
+  const initCode = artifact.creation + expectedArgs.slice(2);
+  const exact = lower(matches[0].input) === initCode;
+  checks.add('creation.constructor-args', exact, 'exact build and three arguments', exact ? 'match' : 'differs');
+  return { ...base, constructorArgs: expectedArgs, initCodeHash: keccakHex(initCode), initCodeVerified: exact };
 }
 
-function checkEvents(checks, { profile, contract }, { receipt }) {
+function checkEvents(checks, { profile, contract, founder }, { receipt }) {
   const logs = Array.isArray(receipt.logs) ? receipt.logs : [];
   const inReceipt = (l) =>
     l.removed !== true &&
@@ -226,32 +244,34 @@ function checkEvents(checks, { profile, contract }, { receipt }) {
   checks.add('event.logs-belong-to-receipt', logs.every(inReceipt), 'every log in this transaction and block', `${logs.length} log(s)`);
   const own = (topic) => logs.filter((l) => lower(l.address) === contract && lower(l.topics?.[0]) === topic);
   const batch = own(CONSECUTIVE_TRANSFER);
-  checks.equal('event.consecutive-transfer-count', batch.length, 1);
+  checks.equal('event.consecutive-transfer-count', batch.length, 2);
   checks.equal('event.no-other-transfer', own(TRANSFER).length, 0);
-  if (batch.length !== 1) return;
-  const expected = [
-    CONSECUTIVE_TRANSFER, topicUint(1), topicAddress(ZERO_ADDRESS), topicAddress(contract), topicUint(profile.supply),
-  ].join(' ');
-  checks.equal('event.consecutive-transfer', [...batch[0].topics, batch[0].data].join(' '), expected);
+  checks.equal('event.no-claim', own(keccakText('Claimed(address,uint256)')).length, 0);
+  if (batch.length !== 2) return;
+  for (const [i, start, end, recipient] of [[0, 1, 60, founder], [1, 61, profile.supply, contract]]) {
+    const expected = [CONSECUTIVE_TRANSFER, topicUint(start), topicAddress(ZERO_ADDRESS), topicAddress(recipient), topicUint(end)];
+    checks.equal(`event.consecutive-transfer-${start}`, [...batch[i].topics, batch[i].data].join(' '), expected.join(' '));
+  }
 }
 
-async function checkState(rpc, checks, { profile, contract, artifact, tree }, { block }) {
+async function checkState(rpc, checks, { profile, contract, artifact, tree, founder }, { block }) {
   const at = { blockHash: block.hash, requireCanonical: true };
   const code = await rpc('eth_getCode', [contract, at]);
   const present = isBytes(code) && code !== '0x';
   checks.require('code.present', present, 'runtime code', present ? 'runtime code' : code);
   const runtime = matchRuntime(artifact, code);
   checks.add('code.matches-build', runtime.ok, 'match', runtime.reason);
-  const { ok: known, named } = nameImmutables(runtime.immutables, { profile, contract });
+  const { ok: known, named } = nameImmutables(runtime.immutables, { profile, tree, founder });
   checks.add(
-    'code.immutables', known, 'the root once, and no unknown value',
-    known ? 'the root once, and no unknown value' : named.map((i) => i.value).join(' ') || 'none',
+    'code.immutables', known, 'both roots, founder and account chain',
+    known ? 'both roots, founder and account chain' : named.map((i) => i.value).join(' ') || 'none',
   );
 
   const call = async (data, count) => words(await rpc('eth_call', [{ to: contract, data }, at]), count);
   const bytes = async (data) => abiString(await rpc('eth_call', [{ to: contract, data }, at]));
-  const ownerOf = async (id) => asAddress((await call(encodeCall('ownerOf(uint256)', wordUint(id)), 1))[0]);
-  const isAllowed = async (account, proof) => asBool((await call(encodeIsAllowed(account, proof), 1))[0]);
+  const ownerSelector = selector('ownerOf(uint256)');
+  const claimantSelector = selector('claimantOf(uint256)');
+  const addressAt = async (prefix, id) => asAddress((await call(prefix + wordUint(id), 1))[0]);
   const supply = String(profile.supply);
 
   await checks.read('state.name', profile.name, async () => (await bytes(encodeCall('name()'))).toString());
@@ -261,24 +281,44 @@ async function checkState(rpc, checks, { profile, contract, artifact, tree }, { 
     await checks.read(`state.interface-0x${id}`, expected, async () =>
       asBool((await call(encodeCall('supportsInterface(bytes4)', id.padEnd(64, '0')), 1))[0]));
   }
-  await checks.read('state.next-id', '1', async () => asUint((await call(encodeCall('nextId()'), 1))[0]));
+  await checks.read('state.founder', founder, async () => asAddress((await call(encodeCall('founder()'), 1))[0]));
   await checks.read('state.total-supply', supply, async () => asUint((await call(encodeCall('totalSupply()'), 1))[0]));
-  await checks.read('state.inventory', supply, async () =>
-    asUint((await call(encodeCall('balanceOf(address)', wordAddress(contract)), 1))[0]));
-  const ids = [1, 2, profile.supply / 2, profile.supply - 1, profile.supply];
-  for (const id of ids) {
-    await checks.read(`state.owner-of-${id}`, contract, () => ownerOf(id));
+  for (const [name, account, balance] of [['inventory', contract, '2940'], ['founder-balance', founder, '60']]) {
+    await checks.read(`state.${name}`, balance, async () =>
+      asUint((await call(encodeCall('balanceOf(address)', wordAddress(account)), 1))[0]));
   }
-  for (const id of [0, profile.supply + 1]) await checks.reverts(`state.owner-of-${id}-reverts`, () => ownerOf(id));
 
-  await checks.read('state.merkle-root', tree.root, async () => `0x${(await call(encodeCall('merkleRoot()'), 1))[0]}`);
-  for (const [account, proof] of Object.entries(tree.proofs)) {
-    await checks.read(`state.allowed-${account}`, true, () => isAllowed(account, proof));
-    await checks.read(`state.unclaimed-${account}`, false, async () =>
-      asBool((await call(encodeCall('claimed(address)', wordAddress(account)), 1))[0]));
-    await checks.read(`state.bogus-proof-refused-${account}`, false, () => isAllowed(account, BOGUS_PROOF));
+  for (const { key, suffix, first } of GROUPS) {
+    const member = async (account, proof) => asBool((await call(encodeMembership(suffix, account, proof), 1))[0]);
+    await checks.read(`state.${key}-root`, tree[key].root, async () =>
+      `0x${(await call(encodeCall(`${key}Root()`), 1))[0]}`);
+    await checks.read(`state.${key}-next-id`, String(first), async () =>
+      asUint((await call(encodeCall(`next${suffix}Id()`), 1))[0]));
+    for (const [account, proof] of Object.entries(tree[key].proofs)) {
+      await checks.read(`state.allowed-${key}-${account}`, true, () => member(account, proof));
+      await checks.read(`state.unclaimed-${key}-${account}`, false, async () =>
+        asBool((await call(encodeCall(`claimed${suffix}(address)`, wordAddress(account)), 1))[0]));
+      await checks.read(`state.bogus-proof-refused-${key}-${account}`, false, () => member(account, BOGUS_PROOF));
+    }
+    await checks.read(`state.outsider-refused-${key}`, false, () => member(OUTSIDER, []));
   }
-  await checks.read('state.outsider-refused', false, () => isAllowed(OUTSIDER, []));
+
+  // Bound concurrency and preserve deterministic evidence order even if replies arrive out of order.
+  for (let start = 1; start <= profile.supply; start += 4) {
+    const ids = Array.from({ length: Math.min(4, profile.supply - start + 1) }, (_, i) => start + i);
+    const reads = ids.flatMap((id) => [
+      { name: `state.owner-of-${id}`, expected: id <= 60 ? founder : contract, call: addressAt(ownerSelector, id) },
+      { name: `state.claimant-of-${id}`, expected: ZERO_ADDRESS, call: addressAt(claimantSelector, id) },
+    ]);
+    const results = await Promise.allSettled(reads.map((read) => read.call));
+    for (const [i, result] of results.entries()) {
+      const { name, expected } = reads[i];
+      checks.equal(name, result.status === 'fulfilled' ? result.value : `error: ${result.reason}`, expected);
+    }
+  }
+  for (const id of [0, profile.supply + 1]) {
+    await checks.reverts(`state.owner-of-${id}-reverts`, () => addressAt(ownerSelector, id));
+  }
 
   for (const id of [1, profile.supply]) {
     for (const price of SALE_PRICES) {
@@ -292,9 +332,12 @@ async function checkState(rpc, checks, { profile, contract, artifact, tree }, { 
 
   // Content receipts are SHA-256 of the metadata bytes. They are unrelated to the Keccak-256 runtime codeHash.
   const contentReceipts = [];
-  for (const id of ids) {
+  for (const id of [1, 60, 61, 1530, 1531, 3000]) {
     const label = `state.metadata-${id}`;
-    const expected = { id, chainId: profile.chainId, collection: contract, name: `place #${id}`, $PLACE: 1, bound_key: null };
+    const expected = {
+      id, chainId: profile.chainId, collection: contract, name: `place #${id}`,
+      tile_id: null, holder_address: id <= 60 ? founder : null, words: null, place_value: 1, bound_key: null,
+    };
     await checks.attempt(label, JSON.stringify(expected), async () => {
       const content = dataUriBytes(await bytes(encodeCall('tokenURI(uint256)', wordUint(id))));
       const digest = sha256(content);
@@ -303,8 +346,7 @@ async function checkState(rpc, checks, { profile, contract, artifact, tree }, { 
       contentReceipts.push({ id, sha256: digest, byteLength: content.length });
       const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(content);
       const json = JSON.parse(text);
-      // tile, address and words must exist; their values are the contract's own and are covered by the code check.
-      const ok = Object.keys(json ?? {}).join() === METADATA_KEYS && Object.entries(expected).every(([k, v]) => json[k] === v);
+      const ok = JSON.stringify(json) === JSON.stringify(expected);
       checks.add(label, ok, JSON.stringify(expected), ok ? JSON.stringify(expected) : text.slice(0, 500));
     });
   }
@@ -321,12 +363,17 @@ export async function verifyDeployment(rpc, input) {
     ...input,
     profile: input.profile ?? SEPOLIA,
     confirmations: input.confirmations ?? 12,
+    founder: lower(input.founder),
     contract: lower(input.contract),
     transactionHash: lower(input.transactionHash),
   };
-  const { profile, tree, contract, transactionHash } = request;
-  checks.equal('tree.root', tree.root, profile.root);
-  checks.equal('tree.proofs', JSON.stringify(tree.proofs), JSON.stringify(profile.proofs));
+  const { profile, tree, contract, transactionHash, founder } = request;
+  checks.require('founder', isAddress(founder) && founder !== ZERO_ADDRESS && founder !== contract,
+    'explicit nonzero founder distinct from collection', founder);
+  for (const { key } of GROUPS) {
+    checks.equal(`tree.${key}.root`, tree[key].root, profile.root);
+    checks.equal(`tree.${key}.proofs`, JSON.stringify(tree[key].proofs), JSON.stringify(profile.proofs));
+  }
   checks.stop();
 
   const mined = await checkTransaction(rpc, checks, request);
@@ -346,7 +393,9 @@ export async function verifyDeployment(rpc, input) {
     contract,
     transactionHash,
     blockNumber: mined.number,
-    root: tree.root,
+    individualsRoot: tree.individuals.root,
+    organisationsRoot: tree.organisations.root,
+    founder,
     codeHash: code.codeHash,
   };
   const evidence = {

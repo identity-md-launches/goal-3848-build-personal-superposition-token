@@ -1,5 +1,5 @@
 // Parsing and rejection of the operator's files. Nothing here touches the network.
-import { isAddress, isBytes, isBytes32, lower, merkleRootFrom } from './evm.mjs';
+import { ZERO_ADDRESS, isAddress, isBytes, isBytes32, lower, merkleRootFrom } from './evm.mjs';
 
 export class InputError extends Error {
   constructor(message) {
@@ -22,8 +22,10 @@ export function parseArtifact(json) {
   );
   const constructors = json.abi.filter((e) => e?.type === 'constructor');
   need(
-    constructors.length === 1 && constructors[0].inputs?.length === 1 && constructors[0].inputs[0]?.type === 'bytes32',
-    'artifact: the constructor is not Place(bytes32)',
+    constructors.length === 1 && constructors[0].stateMutability === 'nonpayable' &&
+      Array.isArray(constructors[0].inputs) &&
+      JSON.stringify(constructors[0].inputs.map((i) => i?.type)) === '["bytes32","bytes32","address"]',
+    'artifact: the constructor is not Place(bytes32,bytes32,address)',
   );
   const creation = json.bytecode?.object;
   const runtime = json.deployedBytecode?.object;
@@ -50,12 +52,14 @@ export function parseArtifact(json) {
       return { start, length };
     });
   });
-  need(immutables.length > 0, 'artifact: no immutables, but Place stores its root in one');
+  need(immutables.length > 0, 'artifact: no immutables, expected two roots, founder and account chain');
+  const offsets = immutables.flat().map(({ start }) => start).sort((a, b) => a - b);
+  need(offsets.every((start, i) => !i || start >= offsets[i - 1] + 32), 'artifact: overlapping immutable slots');
   return { creation: lower(creation), runtime: lower(runtime), immutables };
 }
 
 /** Tree generator output -> { root, proofs } in lowercase, every proof recomputed against the root. */
-export function parseTree(json, chainId) {
+function parseGroup(json, chainId) {
   need(isObject(json), 'tree: expected a JSON object {root, proofs}');
   need(isBytes32(json.root), 'tree: root must be 32-byte 0x hex');
   need(isObject(json.proofs), 'tree: proofs must be an object of address -> bytes32[]');
@@ -74,6 +78,20 @@ export function parseTree(json, chainId) {
   return { root, proofs };
 }
 
+export function parseTree(json, chainId) {
+  need(isObject(json) && json.individuals && json.organisations, 'tree: expected individuals and organisations');
+  if (json.chainId !== undefined) need(json.chainId === chainId, `tree: chainId ${json.chainId} is not ${chainId}`);
+  return {
+    individuals: parseGroup(json.individuals, chainId),
+    organisations: parseGroup(json.organisations, chainId),
+  };
+}
+
+export function parseFounder(value) {
+  need(isAddress(value) && lower(value) !== ZERO_ADDRESS, '--founder must be a nonzero 20-byte 0x address');
+  return lower(value);
+}
+
 const CREATION_KEYS = {
   create2: ['method', 'creator', 'salt', 'constructorArgs'],
   create: ['method', 'creator', 'nonce'],
@@ -90,7 +108,7 @@ export function parseCreation(json) {
     return { method: 'create', creator: lower(json.creator), nonce: json.nonce };
   }
   need(isBytes32(json.salt), 'creation: salt must be bytes32 (the salt CREATE2 received)');
-  need(isBytes(json.constructorArgs), 'creation: constructorArgs must be 0x hex (the 32-byte root)');
+  need(isBytes(json.constructorArgs), 'creation: constructorArgs must be 0x hex (both roots and the padded founder)');
   return {
     method: 'create2',
     creator: lower(json.creator),

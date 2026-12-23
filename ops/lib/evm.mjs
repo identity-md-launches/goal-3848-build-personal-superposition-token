@@ -21,10 +21,13 @@ export const topicAddress = (a) => `0x${wordAddress(a)}`;
 export const topicUint = (n) => `0x${wordUint(n)}`;
 export const selector = (signature) => keccakText(signature).slice(0, 10);
 
+export const encodeConstructor = (tree, founder) =>
+  tree.individuals.root + tree.organisations.root.slice(2) + wordAddress(founder);
+
 export const encodeCall = (signature, ...words) => selector(signature) + words.join('');
-export const encodeIsAllowed = (account, proof) =>
+export const encodeMembership = (group, account, proof) =>
   encodeCall(
-    'isAllowed(address,bytes32[])',
+    `is${group}(address,bytes32[])`,
     wordAddress(account),
     wordUint(0x40),
     wordUint(proof.length),

@@ -4,13 +4,13 @@ import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { isAddress, isBytes32, lower } from './lib/evm.mjs';
-import { InputError, parseArtifact, parseCreation, parseTree } from './lib/inputs.mjs';
+import { InputError, parseArtifact, parseCreation, parseFounder, parseTree } from './lib/inputs.mjs';
 import { checkPackagePaths, writeRelease } from './lib/package.mjs';
 import { checkRpcUrl, createRpc } from './lib/rpc.mjs';
 import { SEPOLIA, VerificationError, verifyDeployment } from './lib/verify.mjs';
 
 const USAGE = `Usage: node ops/verify-deployment.mjs --rpc-url <https url> --tx <hash> --contract <address>
-         --artifact <Place.json> --tree <sepolia.json>
+         --artifact <Place.json> --tree <sepolia-groups.json> --founder <address>
          [--factory <address> --creation <creation.json> [--creator <address>]]
          [--deployer <address>] [--confirmations <n>] [--site <dir> --out <new dir>]
 
@@ -19,7 +19,7 @@ Exit codes: 0 verified, 1 a check, an RPC read or the write failed, 2 bad input.
 
 const text = { type: 'string' };
 const OPTIONS = {
-  'rpc-url': text, tx: text, contract: text, artifact: text, tree: text, factory: text, creation: text, creator: text,
+  'rpc-url': text, tx: text, contract: text, artifact: text, tree: text, founder: text, factory: text, creation: text, creator: text,
   deployer: text, confirmations: text, site: text, out: text, help: { type: 'boolean' },
 };
 
@@ -39,7 +39,7 @@ export function parseInputs(argv) {
     throw new InputError(error.message);
   }
   if (args.help) return { help: true };
-  for (const name of ['rpc-url', 'tx', 'contract', 'artifact', 'tree']) {
+  for (const name of ['rpc-url', 'tx', 'contract', 'artifact', 'tree', 'founder']) {
     if (!args[name]) throw new InputError(`--${name} is required`);
   }
   if (!isBytes32(args.tx)) throw new InputError('--tx must be a 32-byte 0x hash');
@@ -57,7 +57,10 @@ export function parseInputs(argv) {
   } catch (error) {
     throw new InputError(error.message);
   }
+  const founder = parseFounder(args.founder);
+  if (founder === lower(args.contract)) throw new InputError('--founder cannot be the collection');
   const request = {
+    founder,
     contract: lower(args.contract),
     transactionHash: lower(args.tx),
     artifact: parseArtifact(readJson('artifact', args.artifact)),

@@ -1,98 +1,70 @@
-# Sepolia deployment rehearsal for `src/Place.sol:Place`
+# Sepolia deployment rehearsal for Place
 
-This prepares the launch inputs and simulates the deployment. It does not deploy: nothing here holds a key, broadcasts,
-reaches an RPC endpoint or writes a receipt. **No Sepolia deployment, address, transaction or receipt exists because of
-this rehearsal.** Launch configuration (factory, salt, deployer, fees) belongs to the release workflow.
+This workflow builds and reviews launch inputs offline. It produces no public transaction or deployment receipt.
+The release operator supplies the approved founder explicitly to both tools. Neither tool infers it from the
+treasury, deployer, factory or allowlist.
 
-## The one deployment
+## Launch inputs
 
 | Field | Value |
 |---|---|
-| Contract | `src/Place.sol:Place` |
-| Chain | Sepolia, 11155111 |
-| Constructor | `Place(bytes32 root_)`, nonpayable, value 0 |
-| `root_` (also the ABI-encoded argument) | `0x2d28386345be0603e2ca44176202d283b31533202b8070b80db670540dea8bb8` |
-| Compiler | solc 0.8.26, cancun, optimizer on with 200 runs, no via-IR, `bytecode_hash = "none"`, `cbor_metadata = false`, no libraries |
+| Target | `src/Place.sol:Place` on Sepolia, chain 11155111 |
+| Constructor | `Place(bytes32 individualsRoot_, bytes32 organisationsRoot_, address founder_)`, nonpayable, value 0 |
+| Both test roots | `0x2d28386345be0603e2ca44176202d283b31533202b8070b80db670540dea8bb8` |
+| Treasury and sole test member of each group | `0x4e0fA57Bde726079356537E2F34d671E9F41ADbc` |
+| Compiler | solc 0.8.26, Cancun, optimizer 200 runs, via-IR off, bytecode hash and CBOR off, no linked libraries |
 
-There is no initializer, sale, pool or separate token. The root is `keccak256(abi.encodePacked(treasury))`, so the sole
-member `0x4e0fA57Bde726079356537E2F34d671E9F41ADbc` claims with proof `[]`. The treasury is a constant in the contract.
+The founder receives IDs 1–60 at construction. The collection holds IDs 61–1530 for individuals and
+1531–3000 for organisations. Each root is the packed address leaf of the treasury. On this test fixture
+the member can call `claimIndividual([])` and `claimOrganisation([])` once each, receiving 61 and 1531
+if first in each pool. A proof reserves no ID. Keep the deployment block free of claims and transfers
+so its closing state can be verified.
 
-## Repeat with the final artifact
+## Reproduce the export
 
-Run on a clean checkout of the frozen, integrated commit. Needs Foundry (checked with 1.9.0), a local solc 0.8.26 and
-Node 22. No packages to install.
+Use a clean copy of the integrated commit with Foundry, local solc 0.8.26 and Node 22. Set `FOUNDER`
+to the approved address and `RELEASE_DIR` to an existing review directory. No package install is needed.
 
 ```sh
 forge build --force --offline
 forge test --offline
-node --test 'test/deploy/*.test.mjs'          # needs the build above
+PST_REQUIRE_COMPILED=1 node --test test/ops/*.test.mjs test/deploy/*.test.mjs
 forge script script/Sepolia.s.sol:SepoliaRehearsal --offline --chain-id 11155111 --no-isolate
-node tools/deploy/export.mjs --out "$RELEASE_DIR/launch-inputs.json"   # outside the repository; refuses to overwrite
-node tools/deploy/export.mjs --expect "$RELEASE_DIR/launch-inputs.json" # fails unless byte-identical
+node tools/deploy/export.mjs --founder "$FOUNDER" --out "$RELEASE_DIR/launch-inputs.json"
+node tools/deploy/export.mjs --founder "$FOUNDER" --expect "$RELEASE_DIR/launch-inputs.json"
 ```
 
-Reviewers regenerate the file on their own checkout and pass the approved copy to `--expect`. The export is a generated
-product: do not commit it. Keep `out/Place.sol/Place.json` from the same build for
-[`ops/verify-deployment.mjs`](../ops/README.md).
+The rehearsal script uses the treasury as its **test founder**. Its `guard(individualsRoot, organisationsRoot, founder)`
+requires the test chain, both pinned roots and that fixture founder. `deployDirect` takes the same arguments.
+`deployViaFactory` takes the rehearsal factory first. The script simulates both routes with a rehearsal salt.
+If the approved founder differs, this script's gas estimate covers only its fixture. Place itself rejects either
+zero root, a zero founder or the collection as founder. The operator must check the chain and approved inputs.
 
-`forge script` must keep `--no-isolate`. Without it, the script's `createGas` also contains the intrinsic cost, so
-`transactionGas` counts that cost twice. Leave off `--chain-id` and the guard fails with `WrongChain(31337)`.
+Keep `--no-isolate` to avoid double counting intrinsic gas. The two-pool rehearsal measured 18,418 bytes of
+init code including arguments and 17,693 bytes of runtime. The direct estimate was 3,974,367 gas and the
+simulated CREATE2 factory estimate was 3,985,339 gas. Repeat after integration and estimate against the real
+factory before choosing a gas limit. The estimate excludes deploying that factory.
 
-## Interfaces
+## Export interface
 
-`script/Sepolia.s.sol`:
+`node tools/deploy/export.mjs --founder ADDRESS [--artifact FILE] [--tree FILE] [--out FILE] [--expect FILE]`
+uses `out/Place.sol/Place.json` and `tools/tree/sepolia-groups.json` by default.
+The module exports `buildExport(artifact, groups, founder, rootDir?)`.
+The command writes JSON to stdout or exclusively creates the requested file. A refusal exits 1.
+Reviewers can regenerate the export on their own checkout with `--expect` for an exact comparison.
 
-- `SepoliaRehearsal.guard(root)` reverts `WrongChain(actual)` or `WrongRoot(actual)`.
-- `deployDirect(root)` and `deployViaFactory(factory, root)` run the guard, then construct.
-- `run()` guards, simulates both routes and returns sizes and gas estimates, not addresses.
-- `RehearsalFactory.deploy(salt, initCode)` is a CREATE2 stand-in. It is **not** the launch factory, and
-  `REHEARSAL_SALT` is not a launch salt.
-
-The guard protects these rehearsal functions only. `Place` itself accepts any non-zero root on any chain, so a release
-workflow that deploys the artifact by another path must check chain and root itself.
-
-`tools/deploy/export.mjs [--artifact FILE] [--tree FILE] [--out FILE] [--expect FILE]` prints JSON
-(`schema: "pst-launch-inputs@1"`) and exits 1 on any refusal. Defaults are `out/Place.sol/Place.json` and
-`tools/tree/sepolia.json`.
-
-| Export field | Use |
+| Field in `pst-launch-inputs@1` | Use |
 |---|---|
-| `contractName`, `source`, `chainId`, `compiler`, `deployments` | The release workflow's manifest |
-| `constructor.encodedArgs` | `constructorArgs` in the verifier's creation file |
-| `creationCode`, `initCode` | Length, keccak256 and SHA-256, without and with the argument |
-| `runtimeTemplate` | Build runtime with immutables zeroed; **not** the deployed code hash |
-| `sources` | keccak256 of every compiled source |
-| `abi`, `abiSha256` | The ABI to review; the hash covers its compact JSON |
+| `contractName`, `source`, `chainId`, `compiler` | Reviewed build and chain |
+| `deployments[0].constructorArgs` | Individuals root, organisations root, founder address in order |
+| `constructor.encodedArgs` | Exactly 96 bytes, two roots then the founder left-padded with 12 zero bytes |
+| `creationCode`, `initCode` | Byte counts, Keccak-256 and SHA-256 before and after appending the arguments |
+| `runtimeTemplate` | Runtime with immutable slots still zeroed |
+| `sources` | Keccak-256 of each compiled source |
+| `abi`, `abiSha256` | ABI and SHA-256 of its compact JSON |
 
-It refuses a tree other than the singleton, another target, compiler or setting, linked libraries, another constructor
-shape, code over the EIP-170/EIP-3860 limits, and an artifact whose source hashes differ from the checkout. It trusts
-the artifact's bytecode to come from those sources, so always export right after `forge build --force`.
-
-## Gas and code size
-
-Measured on the sources this item started from. **Repeat after integration**; these change with the contract.
-
-| | Direct CREATE | Simulated factory CREATE2 |
-|---|---:|---:|
-| Creation code / with argument (bytes) | 6,489 / 6,521 | same |
-| Runtime (bytes, limit 24,576) | 6,260 | 6,260 |
-| Creation or factory call gas | 1,334,338 | 1,338,259 |
-| Transaction intrinsic and calldata gas | 124,352 | 125,248 |
-| Estimated transaction gas | 1,458,690 | 1,463,507 |
-| `cast estimate` on local anvil (chain 31337, nothing sent) | 1,456,751 | 1,481,347 |
-
-The factory column assumes a factory that takes the init code as calldata. A real launch factory may add bookkeeping,
-events or access checks; estimate against it before setting a gas limit. Factory deployment cost is not included.
-
-## Two different factories
-
-| | External launch factory | Wallet creation on claim |
-|---|---|---|
-| What it creates | The `Place` collection, once | A `PlaceAccount` wallet per claimed id |
-| Contract | Chosen by the release workflow (`RehearsalFactory` only imitates it) | `src/accounts/PlaceAccountFactory.sol`, callable only by its collection |
-| Evidence | Deployment transaction, factory, CREATE2 creator and salt, or CREATE nonce, checked by `ops/verify-deployment.mjs --factory --creation` | `AccountActivated` and `accountOf(id)` in later claim transactions |
-| Status here | Simulated only | **Not wired into `Place`** at these sources; a claim creates no wallet |
-
-Claim evidence never proves the deployment, and deployment evidence never shows that a wallet exists. If integration
-makes `Place` inherit `PlaceAccounts`, the constructor will also create the account factory, raising size and gas.
-Re-run everything above; the export picks up the new sources and ABI.
+The exporter checks both singleton trees, compiler settings, source digests, constructor types, links and
+EIP-170/EIP-3860 limits. Build from reviewed sources first because the exporter trusts the artifact's bytecode.
+Keep that same artifact for [verification and packaging](../ops/README.md). Use the same approved founder
+and, for CREATE2, the full `constructor.encodedArgs` in the creation file. The verifier needs the actual
+mined transaction and contract from the release workflow. Account activation is separate from deployment.

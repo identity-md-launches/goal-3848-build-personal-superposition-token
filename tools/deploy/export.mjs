@@ -5,6 +5,8 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { encodeConstructor } from '../../ops/lib/evm.mjs';
+import { parseFounder, parseTree } from '../../ops/lib/inputs.mjs';
 import { generateTree } from '../tree/tree.mjs';
 import { keccak_256 } from '../tree/vendor/noble/sha3.js';
 
@@ -35,11 +37,13 @@ function checkTree(tree) {
   need(expected.root === ROOT, 'tree: generator disagrees with the pinned root');
   need(tree.root === ROOT, `tree: root ${tree.root} is not the Sepolia singleton root`);
   need(same(tree.proofs, expected.proofs), 'tree: proofs must be exactly the treasury with an empty proof');
-  need(tree.chainId === undefined || tree.chainId === 11155111, 'tree: wrong chainId');
 }
 
-export function buildExport(artifact, tree, rootDir = ROOT_DIR) {
-  checkTree(tree);
+export function buildExport(artifact, groups, founderAddress, rootDir = ROOT_DIR) {
+  const founder = parseFounder(founderAddress);
+  const tree = parseTree(groups, 11155111);
+  checkTree(tree.individuals);
+  checkTree(tree.organisations);
   const meta = artifact.metadata;
   need(meta?.settings && meta.sources && meta.compiler, 'artifact: metadata is missing; use a `forge build` artifact');
   const s = meta.settings;
@@ -65,13 +69,13 @@ export function buildExport(artifact, tree, rootDir = ROOT_DIR) {
   const constructors = artifact.abi.filter((e) => e.type === 'constructor');
   need(
     constructors.length === 1 && constructors[0].stateMutability === 'nonpayable' &&
-      same(constructors[0].inputs.map((i) => i.type), ['bytes32']),
-    'artifact: constructor must be a nonpayable Place(bytes32)',
+      same(constructors[0].inputs.map((i) => i.type), ['bytes32', 'bytes32', 'address']),
+    'artifact: constructor must be a nonpayable Place(bytes32,bytes32,address)',
   );
 
   const creation = code(artifact.bytecode?.object, 'bytecode');
   const runtime = code(artifact.deployedBytecode?.object, 'deployedBytecode');
-  const args = Buffer.from(ROOT.slice(2), 'hex');
+  const args = Buffer.from(encodeConstructor(tree, founder).slice(2), 'hex');
   const initCode = Buffer.concat([creation, args]);
   need(runtime.length <= 24576, `runtime code is ${runtime.length} bytes, over the 24576 limit`);
   need(initCode.length <= 49152, `init code is ${initCode.length} bytes, over the 49152 limit`);
@@ -93,7 +97,7 @@ export function buildExport(artifact, tree, rootDir = ROOT_DIR) {
     },
     sources,
     constructor: {
-      inputs: [{ name: constructors[0].inputs[0].name, type: 'bytes32' }],
+      inputs: constructors[0].inputs.map(({ name, type }) => ({ name, type })),
       encodedArgs: hex(args),
       value: '0',
     },
@@ -101,7 +105,7 @@ export function buildExport(artifact, tree, rootDir = ROOT_DIR) {
     initCode: digest(initCode),
     // Immutables are zero in this template, so it is not the hash of deployed code.
     runtimeTemplate: digest(runtime),
-    deployments: [{ contract, constructorArgs: [ROOT], value: '0' }],
+    deployments: [{ contract, constructorArgs: [tree.individuals.root, tree.organisations.root, founder], value: '0' }],
     abiSha256: sha256(Buffer.from(JSON.stringify(artifact.abi))),
     abi: artifact.abi,
   };
@@ -109,11 +113,11 @@ export function buildExport(artifact, tree, rootDir = ROOT_DIR) {
 
 function main() {
   const { values } = parseArgs({
-    options: { artifact: { type: 'string' }, tree: { type: 'string' }, out: { type: 'string' }, expect: { type: 'string' } },
+    options: { founder: { type: 'string' }, artifact: { type: 'string' }, tree: { type: 'string' }, out: { type: 'string' }, expect: { type: 'string' } },
   });
   const artifact = readJson(values.artifact ?? join(ROOT_DIR, 'out/Place.sol/Place.json'));
-  const tree = readJson(values.tree ?? join(ROOT_DIR, 'tools/tree/sepolia.json'));
-  const text = `${JSON.stringify(buildExport(artifact, tree), null, 2)}\n`;
+  const tree = readJson(values.tree ?? join(ROOT_DIR, 'tools/tree/sepolia-groups.json'));
+  const text = `${JSON.stringify(buildExport(artifact, tree, values.founder), null, 2)}\n`;
   if (values.expect) {
     need(readFileSync(values.expect, 'utf8') === text, `export differs from the reviewed file ${values.expect}`);
   }

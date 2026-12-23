@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  create2Address, createAddress, encodeCall, encodeIsAllowed, merkleRootFrom, topicAddress, topicUint, wordAddress, wordUint,
+  create2Address, createAddress, encodeCall, encodeMembership, merkleRootFrom, topicAddress, topicUint, wordAddress, wordUint,
 } from '../../ops/lib/evm.mjs';
 import { keccakText } from '../../ops/lib/keccak.mjs';
 import { RpcError } from '../../ops/lib/rpc.mjs';
@@ -16,31 +16,38 @@ export const DEPLOYER = `0x${'de'.repeat(20)}`;
 export const STRANGER = `0x${'57'.repeat(20)}`;
 const SALT = topicUint(7);
 const NONCE = 5;
-const ARGS = SEPOLIA.root.slice(2);
+export const FOUNDER = `0x${'42'.repeat(20)}`;
+const ARGS = SEPOLIA.root.slice(2).repeat(2) + wordAddress(FOUNDER);
 export const hash = (text) => keccakText(`synthetic ${text}`);
 const hex = (n) => `0x${n.toString(16)}`;
 
 const zeros = '00'.repeat(32);
-/** Shaped like the build of Place(bytes32 root_): one immutable, the root, in two places. The code itself is made up. */
+/** Shaped like the build of Place with four immutable slots and one repeat. The code itself is made up. */
 export const artifact = () => ({
-  abi: [{ type: 'constructor', inputs: [{ name: 'root_', type: 'bytes32' }] }],
+  abi: [{ type: 'constructor', stateMutability: 'nonpayable', inputs: [
+    { name: 'individualsRoot_', type: 'bytes32' }, { name: 'organisationsRoot_', type: 'bytes32' },
+    { name: 'founder_', type: 'address' },
+  ] }],
   metadata: { settings: { compilationTarget: { 'src/Place.sol': 'Place' } } },
   bytecode: { object: '0x6080604052aabbcc' },
   deployedBytecode: {
-    object: `0x6001${zeros}6002${zeros}00`,
-    immutableReferences: { 31: [{ start: 2, length: 32 }, { start: 36, length: 32 }] },
+    object: `0x6001${zeros}6002${zeros.repeat(4)}00`,
+    immutableReferences: { 31: [{ start: 2, length: 32 }, { start: 36, length: 32 }],
+      32: [{ start: 68, length: 32 }], 33: [{ start: 100, length: 32 }], 34: [{ start: 132, length: 32 }],
+    },
   },
 });
 const root = SEPOLIA.root.slice(2);
-export const goodCode = `0x6001${root}6002${root}00`;
+export const goodCode = `0x6001${root}6002${ARGS}${wordUint(SEPOLIA.chainId)}00`;
 
 export const abiText = (value) => {
   const bytes = Buffer.from(value);
   return `0x${wordUint(32)}${wordUint(bytes.length)}${bytes.toString('hex').padEnd(Math.ceil(bytes.length / 32) * 64, '0')}`;
 };
 export const metadata = (contract, id, change = {}) => JSON.stringify({
-  id, chainId: SEPOLIA.chainId, collection: contract, name: `place #${id}`, tile: null, address: null, words: null,
-  $PLACE: 1, bound_key: null, ...change,
+  id, chainId: SEPOLIA.chainId, collection: contract, name: `place #${id}`, tile_id: null,
+  holder_address: id <= 60 ? FOUNDER : null, words: null,
+  place_value: 1, bound_key: null, ...change,
 });
 export const sha256 = (text) => `0x${createHash('sha256').update(text).digest('hex')}`;
 /** Serve `text` as the metadata of `id`, with the receipt that matches it. */
@@ -65,19 +72,23 @@ export function chain(kind = 'direct', edit = () => {}) {
   const place = { transactionHash: txHash, blockHash, blockNumber: hex(100), transactionIndex: '0x1' };
   const calls = {
     [encodeCall('totalSupply()')]: topicUint(3000),
-    [encodeCall('balanceOf(address)', wordAddress(contract))]: topicUint(3000),
-    [encodeCall('merkleRoot()')]: SEPOLIA.root,
+    [encodeCall('balanceOf(address)', wordAddress(contract))]: topicUint(2940),
+    [encodeCall('balanceOf(address)', wordAddress(FOUNDER))]: topicUint(60),
+    [encodeCall('founder()')]: topicAddress(FOUNDER),
+    [encodeCall('individualsRoot()')]: SEPOLIA.root,
+    [encodeCall('organisationsRoot()')]: SEPOLIA.root,
     [encodeCall('name()')]: abiText('place'),
     [encodeCall('symbol()')]: abiText('P$T'),
     [encodeCall('treasury()')]: topicAddress(TREASURY),
-    [encodeCall('nextId()')]: topicUint(1),
-    [encodeCall('claimed(address)', wordAddress(TREASURY))]: topicUint(0),
+    [encodeCall('nextIndividualId()')]: topicUint(61),
+    [encodeCall('nextOrganisationId()')]: topicUint(1531),
+    [encodeCall('claimedOrganisation(address)', wordAddress(TREASURY))]: topicUint(0),
+    [encodeCall('claimedIndividual(address)', wordAddress(TREASURY))]: topicUint(0),
   };
   for (const id of ['01ffc9a7', '80ac58cd', '5b5e139f', '2a55205a', 'ffffffff']) {
     calls[encodeCall('supportsInterface(bytes4)', id.padEnd(64, '0'))] = topicUint(id === 'ffffffff' ? 0 : 1);
   }
-  for (const id of [1, 2, 1500, 2999, 3000]) {
-    calls[encodeCall('ownerOf(uint256)', wordUint(id))] = topicAddress(contract);
+  for (const id of [1, 60, 61, 1530, 1531, 3000]) {
     serveMetadata(calls, id, metadata(contract, id));
   }
 
@@ -100,9 +111,14 @@ export function chain(kind = 'direct', edit = () => {}) {
       ...place, from: DEPLOYER, to: direct ? null : FACTORY, status: '0x1', contractAddress: direct ? contract : null,
       gasUsed: '0x5208', type: '0x2', syntheticExtraField: 'kept as received',
       logs: [{
-        ...place, address: contract, logIndex: '0x0', removed: false, data: topicUint(3000),
+        ...place, address: contract, logIndex: '0x0', removed: false, data: topicUint(60),
         topics: [
-          keccakText('ConsecutiveTransfer(uint256,uint256,address,address)'), topicUint(1), topicUint(0), topicAddress(contract),
+          keccakText('ConsecutiveTransfer(uint256,uint256,address,address)'), topicUint(1), topicUint(0), topicAddress(FOUNDER),
+        ],
+      }, {
+        ...place, address: contract, logIndex: '0x1', removed: false, data: topicUint(3000),
+        topics: [
+          keccakText('ConsecutiveTransfer(uint256,uint256,address,address)'), topicUint(61), topicUint(0), topicAddress(contract),
         ],
       }],
     },
@@ -115,13 +131,17 @@ export function chain(kind = 'direct', edit = () => {}) {
     failing: new Set(), // calldata for which the endpoint breaks instead of answering
     isAllowed: (account, proof) => topicUint(merkleRootFrom(account, proof) === SEPOLIA.root ? 1 : 0),
     royalty: (id, price) => `0x${wordAddress(TREASURY)}${wordUint((price * 2n) / 100n)}`,
+    trace: { calls: [{ type: 'CREATE', from: FACTORY, to: contract, input: artifact().bytecode.object + args }] },
     seen: [],
   };
   edit(c);
 
+  const owner = encodeCall('ownerOf(uint256)');
+  const claimant = encodeCall('claimantOf(uint256)');
   c.rpc = async (method, params) => {
     c.seen.push([method, params]);
     switch (method) {
+      case 'debug_traceTransaction': return c.trace;
       case 'eth_chainId': return c.chainId;
       case 'eth_blockNumber': return c.head;
       case 'eth_getTransactionByHash': return params[0] === txHash ? c.tx : null;
@@ -143,10 +163,16 @@ export function chain(kind = 'direct', edit = () => {}) {
     if (c.failing.has(data)) throw new RpcError('missing trie node');
     if (data in calls) return calls[data];
     const arg = (i) => data.slice(10 + 64 * i, 74 + 64 * i);
-    if (data.startsWith(encodeCall('isAllowed(address,bytes32[])'))) {
+    if (data.startsWith(owner) || data.startsWith(claimant)) {
+      const id = Number(`0x${arg(0)}`);
+      if (id >= 1 && id <= 3000) return data.startsWith(owner) ? topicAddress(id <= 60 ? FOUNDER : contract) : topicUint(0);
+      throw new RpcError('execution reverted', { code: 3, reverted: true });
+    }
+    for (const group of ['Individual', 'Organisation']) {
+      if (!data.startsWith(encodeCall(`is${group}(address,bytes32[])`))) continue;
       const account = `0x${arg(0).slice(24)}`;
       const proof = Array.from({ length: Number(`0x${arg(2)}`) }, (_, i) => `0x${arg(3 + i)}`);
-      if (data !== encodeIsAllowed(account, proof)) throw new RpcError('bad calldata');
+      if (data !== encodeMembership(group, account, proof)) throw new RpcError('bad calldata');
       return c.isAllowed(account, proof);
     }
     if (data.startsWith(encodeCall('royaltyInfo(uint256,uint256)'))) return c.royalty(BigInt(`0x${arg(0)}`), BigInt(`0x${arg(1)}`));
@@ -155,7 +181,10 @@ export function chain(kind = 'direct', edit = () => {}) {
   return c;
 }
 
-export const tree = () => ({ root: SEPOLIA.root, proofs: { [TREASURY]: [] } });
+export const tree = () => ({
+  individuals: { root: SEPOLIA.root, proofs: { [TREASURY.toLowerCase()]: [] } },
+  organisations: { root: SEPOLIA.root, proofs: { [TREASURY.toLowerCase()]: [] } },
+});
 
 /** A temporary workspace with the operator's files and a small site; returns paths and the argument list. */
 export function workspace(c, { artifactJson = artifact(), treeJson = tree(), extra = [] } = {}) {
@@ -171,7 +200,7 @@ export function workspace(c, { artifactJson = artifact(), treeJson = tree(), ext
   for (const name of ['deployment.json', 'receipt.json']) writeFileSync(join(site, name), '{"placeholder":true}');
   const out = join(dir, 'release', 'sepolia');
   const argv = [
-    '--rpc-url', 'https://rpc.fixture.invalid', '--tx', c.tx?.hash ?? hash('tx'), '--contract', c.contract,
+    '--rpc-url', 'https://rpc.fixture.invalid', '--tx', c.tx?.hash ?? hash('tx'), '--contract', c.contract, '--founder', FOUNDER,
     '--artifact', put('Place.json', artifactJson), '--tree', put('tree.json', treeJson), '--site', site, '--out', out,
   ];
   if (c.creation) argv.push('--factory', c.factory, '--creation', put('creation.json', c.creation));

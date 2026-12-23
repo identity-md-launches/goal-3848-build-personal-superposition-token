@@ -9,6 +9,7 @@ export const READ_METHODS = new Set([
   'eth_getTransactionCount',
   'eth_getCode',
   'eth_call',
+  'debug_traceTransaction',
 ]);
 
 export class RpcError extends Error {

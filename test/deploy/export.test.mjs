@@ -12,16 +12,18 @@ import { buildExport } from '../../tools/deploy/export.mjs';
 const path = (p) => fileURLToPath(new URL(`../../${p}`, import.meta.url));
 const TOOL = path('tools/deploy/export.mjs');
 const ROOT = '0x2d28386345be0603e2ca44176202d283b31533202b8070b80db670540dea8bb8';
+const FOUNDER = '0x' + 'aB'.repeat(20);
+const ARGS = ROOT + ROOT.slice(2) + FOUNDER.slice(2).toLowerCase().padStart(64, '0');
 const artifact = JSON.parse(readFileSync(path('out/Place.sol/Place.json'), 'utf8'));
-const tree = JSON.parse(readFileSync(path('tools/tree/sepolia.json'), 'utf8'));
+const tree = JSON.parse(readFileSync(path('tools/tree/sepolia-groups.json'), 'utf8'));
 const dir = mkdtempSync(join(tmpdir(), 'pst-export-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
 
-const run = (...args) => spawnSync(process.execPath, [TOOL, ...args], { encoding: 'utf8', cwd: dir });
+const run = (...args) => spawnSync(process.execPath, [TOOL, '--founder', FOUNDER, ...args], { encoding: 'utf8', cwd: dir });
 
 test('two runs and a written file are byte identical', () => {
-  const first = execFileSync(process.execPath, [TOOL], { encoding: 'utf8', cwd: dir });
-  assert.equal(execFileSync(process.execPath, [TOOL], { encoding: 'utf8', cwd: dir }), first);
+  const first = execFileSync(process.execPath, [TOOL, '--founder', FOUNDER], { encoding: 'utf8', cwd: dir });
+  assert.equal(execFileSync(process.execPath, [TOOL, '--founder', FOUNDER], { encoding: 'utf8', cwd: dir }), first);
   const out = join(dir, 'inputs.json');
   assert.equal(run('--out', out).status, 0);
   assert.equal(readFileSync(out, 'utf8'), first);
@@ -29,26 +31,40 @@ test('two runs and a written file are byte identical', () => {
 });
 
 test('export carries the artifact ABI, argument, digests and one deployment', () => {
-  const e = buildExport(artifact, tree);
+  const e = buildExport(artifact, tree, FOUNDER);
   assert.deepEqual(e.abi, artifact.abi);
   assert.equal(e.chainId, 11155111);
-  assert.equal(e.constructor.encodedArgs, ROOT);
+  assert.equal(e.constructor.encodedArgs, ARGS);
   assert.equal(e.constructor.value, '0');
-  assert.deepEqual(e.deployments, [{ contract: 'src/Place.sol:Place', constructorArgs: [ROOT], value: '0' }]);
-  const init = Buffer.from(artifact.bytecode.object.slice(2) + ROOT.slice(2), 'hex');
+  assert.deepEqual(e.deployments, [{ contract: 'src/Place.sol:Place', constructorArgs: [ROOT, ROOT, FOUNDER.toLowerCase()], value: '0' }]);
+  const init = Buffer.from(artifact.bytecode.object.slice(2) + ARGS.slice(2), 'hex');
   assert.equal(e.initCode.bytes, init.length);
   assert.equal(e.initCode.sha256, `0x${createHash('sha256').update(init).digest('hex')}`);
-  assert.equal(e.creationCode.bytes, init.length - 32);
+  assert.equal(e.creationCode.bytes, init.length - 96);
   assert.ok(e.sources['src/Place.sol'] && e.sources['src/collection/Encoding.sol']);
 });
 
-test('refuses other trees', () => {
-  for (const bad of [
-    { ...tree, root: `0x${'11'.repeat(32)}` },
-    { ...tree, proofs: {} },
-    { ...tree, proofs: { ...tree.proofs, [`0x${'22'.repeat(20)}`]: [] } },
-    { ...tree, chainId: 1 },
-  ]) assert.throws(() => buildExport(artifact, bad), /tree:/);
+test('founder is explicit, nonzero and affects the init code', () => {
+  const missing = spawnSync(process.execPath, [TOOL], { encoding: 'utf8', cwd: dir });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /--founder/);
+  for (const bad of [undefined, '0x12', '0x' + '00'.repeat(20)]) {
+    assert.throws(() => buildExport(artifact, tree, bad), /--founder/);
+  }
+  const a = buildExport(artifact, tree, FOUNDER);
+  const b = buildExport(artifact, tree, Object.keys(tree.individuals.proofs)[0]);
+  assert.notEqual(a.initCode.keccak256, b.initCode.keccak256);
+  assert.deepEqual(a.constructor.inputs.map((i) => i.type), ['bytes32', 'bytes32', 'address']);
+});
+
+test('refuses a legacy tree or a change to either group', () => {
+  assert.throws(() => buildExport(artifact, tree.individuals, FOUNDER), /tree:/);
+  for (const key of ['individuals', 'organisations']) {
+    for (const bad of [
+      undefined, { ...tree[key], root: '0x' + '11'.repeat(32) }, { ...tree[key], proofs: {} },
+      { ...tree[key], proofs: { ...tree[key].proofs, [FOUNDER]: [] } }, { ...tree[key], chainId: 1 },
+    ]) assert.throws(() => buildExport(artifact, { ...tree, [key]: bad }, FOUNDER), /tree:/);
+  }
 });
 
 test('refuses a stale or differently built artifact', () => {
@@ -67,7 +83,7 @@ test('refuses a stale or differently built artifact', () => {
     [(a) => { a.abi.find((x) => x.type === 'constructor').inputs = []; }, /constructor/],
     [(a) => { a.bytecode.object = '0x__$lib$__'; }, /unlinked/],
   ];
-  for (const [edit, message] of cases) assert.throws(() => buildExport(changed(edit), tree), message);
+  for (const [edit, message] of cases) assert.throws(() => buildExport(changed(edit), tree, FOUNDER), message);
 });
 
 test('failures exit 1 without writing; an existing output is kept', () => {

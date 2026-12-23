@@ -58,7 +58,7 @@ export function writeRelease({ site, out, tree, receipt, deployment, evidence })
     }
     // Replace, never write through, a placeholder the site may ship under these names.
     const handoff = {
-      'proofs.json': { root: tree.root, proofs: tree.proofs },
+      'proofs.json': tree,
       'deployment.json': deployment,
       'receipt.json': receipt,
     };
