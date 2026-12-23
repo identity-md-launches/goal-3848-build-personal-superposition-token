@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.26;
+
+import {PlaceAccount, IERC6551PlaceAccount, IPlaceAccountCollection} from "./PlaceAccount.sol";
+import {PlaceAccountFactory} from "./PlaceAccountFactory.sol";
+
+/// @notice Collection mixin. The host calls _activateAccount after claim effects and before ERC721 receiver callbacks.
+abstract contract PlaceAccounts {
+    mapping(address => uint256) private _accountTokenId;
+    uint256 public immutable accountDeploymentChainId = block.chainid;
+    PlaceAccountFactory public immutable accountFactory;
+
+    constructor() {
+        accountFactory = new PlaceAccountFactory(address(this), block.chainid);
+    }
+
+    error AccountAlreadyActive(uint256 id);
+    error AccountControlUnavailable(uint256 id);
+    error InvalidAccountRecipient(uint256 id, address recipient);
+    error AccountChainTooDeep();
+    error WrongAccountChain();
+
+    event AccountActivated(
+        uint256 indexed tokenId,
+        address indexed account,
+        address indexed claimant,
+        uint256 tokenChainId,
+        address collection,
+        uint256 accountChainId,
+        address creator,
+        address implementation,
+        bytes32 salt,
+        bytes32 provenance,
+        uint256 ownershipEpoch
+    );
+
+    function ownerOf(uint256 id) public view virtual returns (address);
+    function claimantOf(uint256 id) public view virtual returns (address);
+    function ownershipEpoch(uint256 id) public view virtual returns (uint256);
+
+    function accountSalt(uint256 id) public view returns (bytes32) {
+        return accountFactory.accountSalt(id);
+    }
+
+    function accountOf(uint256 id) public view returns (address) {
+        return accountFactory.accountOf(id);
+    }
+
+    function isAccountActive(uint256 id) public view returns (bool) {
+        return id != 0 && _accountTokenId[accountOf(id)] == id;
+    }
+
+    function _activateAccount(uint256 id) internal returns (address account) {
+        if (block.chainid != accountDeploymentChainId) revert WrongAccountChain();
+        if (id == 0 || isAccountActive(id)) revert AccountAlreadyActive(id);
+        address claimant = claimantOf(id);
+        address seatOwner = ownerOf(id);
+        uint256 epoch = ownershipEpoch(id);
+        if (claimant == address(0) || seatOwner == address(0) || epoch == 0) revert AccountControlUnavailable(id);
+        _checkRecipient(id, seatOwner);
+        bytes32 salt = accountSalt(id);
+        account = accountFactory.deploy(id);
+        _accountTokenId[account] = id;
+        _emitAccountActivated(id, account, claimant, salt, epoch);
+    }
+
+    function _emitAccountActivated(uint256 id, address account, address claimant, bytes32 salt, uint256 epoch) private {
+        bytes32 provenance = PlaceAccount(payable(account)).provenance();
+        emit AccountActivated(
+            id,
+            account,
+            claimant,
+            accountDeploymentChainId,
+            address(this),
+            accountDeploymentChainId,
+            address(accountFactory),
+            account,
+            salt,
+            provenance,
+            epoch
+        );
+    }
+
+    /// @dev Call before changing ownership on every claim/transfer. Also called during activation.
+    function _checkRecipient(uint256 id, address to) internal view {
+        if (to == address(0) || to == accountOf(id)) revert InvalidAccountRecipient(id, to);
+        address cursor = to;
+        for (uint256 hops; hops < 32; ++hops) {
+            uint256 parentId = _accountTokenId[cursor];
+            address parentCollection = address(this);
+            if (parentId == 0) {
+                if (cursor.code.length == 0) return;
+                uint256 parentChain;
+                bool ok;
+                (ok, parentChain, parentCollection, parentId) = _readToken(cursor);
+                if (!ok) return;
+                if (parentChain != block.chainid || parentCollection == address(0) || parentId == 0) {
+                    revert AccountControlUnavailable(id);
+                }
+            }
+            address next;
+            if (parentCollection == address(this)) {
+                // This collection tracks identity and epoch for its own accounts.
+                if (claimantOf(parentId) == address(0) || ownershipEpoch(parentId) == 0) {
+                    revert AccountControlUnavailable(parentId);
+                }
+                next = ownerOf(parentId);
+            } else {
+                (bool ok, address foundOwner) = _readOwner(parentCollection, parentId);
+                if (!ok) revert AccountControlUnavailable(id);
+                next = foundOwner;
+            }
+            if (next == address(0)) revert AccountControlUnavailable(parentId);
+            if (next == accountOf(id)) revert InvalidAccountRecipient(id, to);
+            cursor = next;
+        }
+        revert AccountChainTooDeep();
+    }
+
+    function _readToken(address account)
+        private
+        view
+        returns (bool ok, uint256 chain, address tokenCollection, uint256 id)
+    {
+        bytes memory input = abi.encodeWithSelector(IERC6551PlaceAccount.token.selector);
+        bytes memory output = new bytes(96);
+        uint256 size;
+        assembly {
+            ok := staticcall(50000, account, add(input, 32), mload(input), add(output, 32), 96)
+            size := returndatasize()
+        }
+        if (!ok || size != 96) return (false, 0, address(0), 0);
+        (chain, tokenCollection, id) = abi.decode(output, (uint256, address, uint256));
+    }
+
+    function _readOwner(address tokenCollection, uint256 id) private view returns (bool ok, address foundOwner) {
+        bytes memory input = abi.encodeWithSelector(IPlaceAccountCollection.ownerOf.selector, id);
+        bytes memory output = new bytes(32);
+        uint256 size;
+        assembly {
+            ok := staticcall(50000, tokenCollection, add(input, 32), mload(input), add(output, 32), 32)
+            size := returndatasize()
+        }
+        if (!ok || size != 32) return (false, address(0));
+        foundOwner = abi.decode(output, (address));
+    }
+}

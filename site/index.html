@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
+<title>P$T* · The aperiodic line</title>
+<meta name="description" content="Inspect a Personal Superposition Token, verify its content receipt and claim on Sepolia.">
+<link rel="stylesheet" href="./style.css">
+<link rel="icon" href="./mark.svg">
+<script type="module" src="./app.js"></script>
+<header><strong>P$T*</strong><span>Sepolia</span><select hidden id="wallet" aria-label="Wallet"></select><button id="connect" disabled>Connect wallet</button></header>
+<main>
+<h1>The aperiodic line</h1>
+<p>Explore 3,000 Personal Superposition Tokens on Sepolia.</p>
+<div class="grid">
+<section aria-label="Place viewer">
+<form id="browse">
+<button id="prev" type="button" aria-label="Previous place" disabled>←</button>
+<label>Place <input id="number" inputmode="numeric" required pattern="[0-9]{1,4}" maxlength="4" value="1"></label> / 3000
+<button>View</button>
+<button id="next" type="button" aria-label="Next place">→</button>
+</form>
+<div class="ticket">
+<div class="ticker"><b>P$T*</b> · $PLACE 1 · $CURRENT unavailable</div>
+<div class="body">
+<h2 id="title">Awaiting verification</h2>
+<div id="state">No place loaded</div>
+<div id="content" hidden>
+<details><summary>Place details and ownership</summary><dl id="fields"></dl></details>
+<div class="tools"><b>SHA-256</b><button id="copy">Copy</button><a id="download" download>Download JSON</a></div>
+<code id="digest" tabindex="0"></code>
+<details><summary>Decoded metadata</summary><pre id="raw"></pre></details>
+</div>
+</div>
+</div>
+</section>
+<section aria-label="Claim">
+<h2>Claim a place</h2>
+<p>One per eligible wallet. Claims bind the next available place, regardless of the ID you view.</p>
+<button disabled id="claim">Claim next place</button>
+<p class="fee">0 ETH + Sepolia network gas</p>
+<div role="status" id="status">Checking deployment and proofs…</div>
+<p id="account"></p>
+<button id="refresh">Refresh</button>
+<p id="tx"></p>
+<details><summary>Deployment receipt</summary><pre id="deployment">Unavailable</pre></details>
+</section>
+</div>
+<footer>UNBOUND means unclaimed. BOUND preserves the original claimant even after transfer. The SHA-256 receipt covers the downloaded JSON. No live quote or mesh source is connected.</footer>
+</main>
+</html>
