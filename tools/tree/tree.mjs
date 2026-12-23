@@ -110,3 +110,26 @@ export function generateTree(input) {
   }
   return { root, proofs };
 }
+
+const GROUP_MAX = 1470;
+
+/**
+ * Two independent single-trees, one per pool, each in the same { root, proofs } shape as generateTree.
+ * Rejects an empty list, a list over 1470 addresses, or an address shared by both lists unless allowShared is set.
+ */
+export function generateGroups(individuals, organisations, { allowShared = false } = {}) {
+  for (const [name, list] of [['individuals', individuals], ['organisations', organisations]]) {
+    if (!Array.isArray(list) || list.length < 1) throw new Error(`${name} must be a non-empty JSON array`);
+    if (list.length > GROUP_MAX) throw new Error(`${name} must have at most ${GROUP_MAX} addresses`);
+  }
+  if (!allowShared) {
+    const individualSet = new Set(individuals.map(normalizeAddress));
+    for (const address of organisations.map(normalizeAddress)) {
+      if (individualSet.has(address)) throw new Error(`address in both lists: ${address}`);
+    }
+  }
+  return {
+    individuals: generateTree(individuals),
+    organisations: generateTree(organisations),
+  };
+}

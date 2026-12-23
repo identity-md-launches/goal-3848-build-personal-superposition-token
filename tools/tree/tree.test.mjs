@@ -5,7 +5,7 @@ import { readFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { generateTree, leafHash, normalizeAddress, verifyProof } from './tree.mjs';
+import { generateGroups, generateTree, leafHash, normalizeAddress, verifyProof } from './tree.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '../..');
@@ -108,6 +108,79 @@ test('CLI regenerates Sepolia and multi-member outputs byte for byte without a n
     assert.equal(fail.status, 1);
     await assert.rejects(readFile(invalid));
     const usage = spawnSync(process.execPath, [join(here, 'generate.mjs')], { encoding: 'utf8' });
+    assert.equal(usage.status, 2);
+    assert.match(usage.stderr, /Usage:/);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test('generateGroups folds each pool to its own single-tree root and rejects cross-tree proofs', () => {
+  const addresses = [...fixtureAddresses].map((x) => x.toLowerCase()).sort();
+  const individuals = addresses.slice(0, 4);
+  const organisations = [treasury];
+  const groups = generateGroups(individuals, organisations);
+  assert.deepEqual(groups.individuals, generateTree(individuals));
+  assert.deepEqual(groups.organisations, generateTree(organisations));
+  assert.equal(groups.individuals.root, evenRoot);
+  assert.equal(groups.organisations.root, singleRoot);
+  for (const address of individuals) {
+    assert.equal(verifyProof(address, groups.individuals.proofs[address], groups.individuals.root), true);
+    assert.equal(verifyProof(address, groups.individuals.proofs[address], groups.organisations.root), false);
+  }
+  assert.equal(verifyProof(treasury, groups.organisations.proofs[treasuryLower], groups.individuals.root), false);
+});
+
+test('generateGroups enforces non-empty lists, the 1470 cap, and the shared-address rule', () => {
+  const addresses = [...fixtureAddresses].map((x) => x.toLowerCase()).sort();
+  assert.throws(() => generateGroups([], [treasury]), /non-empty/);
+  assert.throws(() => generateGroups([treasury], []), /non-empty/);
+  const tooMany = Array.from({ length: 1471 }, (_, i) => `0x${(i + 1).toString(16).padStart(40, '0')}`);
+  assert.throws(() => generateGroups(tooMany, [treasury]), /1470/);
+  assert.throws(() => generateGroups([treasury], tooMany), /1470/);
+  const maxAllowed = Array.from({ length: 1470 }, (_, i) => `0x${(i + 1).toString(16).padStart(40, '0')}`);
+  assert.doesNotThrow(() => generateGroups(maxAllowed, [treasury]));
+  assert.throws(() => generateGroups([treasury], [treasury]), /both lists/);
+  assert.throws(() => generateGroups(addresses, [treasury, addresses[0]]), /both lists/);
+  assert.doesNotThrow(() => generateGroups([treasury], [treasury], { allowShared: true }));
+  assert.doesNotThrow(() => generateGroups(addresses, [treasury, addresses[0].toUpperCase().replace(/^0X/, '0x')], { allowShared: true }));
+});
+
+test('generateGroups is deterministic and independent of input order or case', () => {
+  const addresses = [...fixtureAddresses].map((x) => x.toLowerCase()).sort();
+  const a = generateGroups(addresses, [treasury]);
+  const b = generateGroups([...addresses].reverse(), [treasury.toUpperCase().replace(/^0X/, '0x')]);
+  assert.deepEqual(a, b);
+});
+
+test('CLI --individuals/--organisations/--out regenerates the committed Sepolia groups file and enforces the shared rule', async () => {
+  const scratch = resolve(repo, 'test/scratch');
+  await mkdir(scratch, { recursive: true });
+  const temp = await mkdtemp(join(scratch, 'tree-groups-'));
+  try {
+    const output = join(temp, 'sepolia-groups.json');
+    const run = spawnSync(process.execPath, [
+      join(here, 'generate.mjs'),
+      '--individuals', join(here, 'sepolia-addresses.json'),
+      '--organisations', join(here, 'sepolia-addresses.json'),
+      '--out', output,
+      '--allow-shared',
+    ], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(await readFile(output, 'utf8'), await readFile(join(here, 'sepolia-groups.json'), 'utf8'));
+
+    const rejected = join(temp, 'rejected.json');
+    const shared = spawnSync(process.execPath, [
+      join(here, 'generate.mjs'),
+      '--individuals', join(here, 'sepolia-addresses.json'),
+      '--organisations', join(here, 'sepolia-addresses.json'),
+      '--out', rejected,
+    ], { encoding: 'utf8' });
+    assert.equal(shared.status, 1);
+    assert.match(shared.stderr, /both lists/);
+    await assert.rejects(readFile(rejected));
+
+    const usage = spawnSync(process.execPath, [join(here, 'generate.mjs'), '--individuals', join(here, 'sepolia-addresses.json')], { encoding: 'utf8' });
     assert.equal(usage.status, 2);
     assert.match(usage.stderr, /Usage:/);
   } finally {
